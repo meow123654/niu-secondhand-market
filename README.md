@@ -4,12 +4,39 @@
 
 ## 啟動
 
+Windows 可雙擊 `start-marketplace.cmd`。第一次會安裝 Flask。看到伺服器啟動訊息後，在瀏覽器開啟 [本機市集](http://127.0.0.1:8000/)，並保留啟動視窗。
+
+若直接打開 `index.html`，畫面只會以單機展示模式運作。聊天收件匣需要透過伺服器網址登入。商品頁的「傳訊息給賣家」用於買家發起對話，賣家從「訊息收件匣」回覆。
+
+也可以從 PowerShell 啟動：
+
 ```powershell
 py -m pip install -r requirements.txt
 py server.py
 ```
 
-電腦瀏覽 `http://localhost:8000`。手機連上同一個 Wi-Fi 後，在電腦執行 `ipconfig` 找到 IPv4 位址，再於手機瀏覽 `http://電腦IPv4位址:8000`。兩台裝置必須使用相同伺服器網址，聊天、商品和媒體才能共用。
+GitHub 頁面可用「Code → Download ZIP」下載，也可以用以下指令取得程式碼：
+
+```sh
+git clone https://github.com/meow123654/niu-secondhand-market.git
+cd niu-secondhand-market
+```
+
+電腦瀏覽 `http://127.0.0.1:8000/`。手機連上同一個 Wi-Fi 後，在電腦執行 `ipconfig` 找到 IPv4 位址，再於手機瀏覽 `http://電腦IPv4位址:8000`。瀏覽器都要連到同一台伺服器，聊天、商品和媒體才能共用。
+
+## 課堂展示
+
+準備兩個獨立的瀏覽器工作階段，例如一般視窗與 InPrivate 視窗。兩邊都開啟本機市集，分別以 `seller@example.test` 與 `buyer@example.test` 登入展示帳號。科系可選「資訊工程學系」。
+
+| 步驟 | 操作與預期結果 | 需求／設計／測試 |
+| --- | --- | --- |
+| 1 | 賣家刊登「Demo 資工課本」，設定 0 元、教科書與資工系，並附上 PNG。商品卡和詳情顯示相同的標題與價格，重新整理後仍能開啟。 | FR-02／D2／TC-02、TC-04 |
+| 2 | 買家切換資工系，搜尋「Demo」。看到剛刊登的課本。輸入不相符的字詞看空結果，清除搜尋後回到清單。 | FR-01／D1／TC-01 |
+| 3 | 買家開啟商品頁並送出面交訊息。賣家從收件匣讀取並回覆，買家可讀到回覆。 | FR-03／D3／TC-05 |
+| 4 | 賣家將商品標記預訂，再標記售出。買家重新整理後看到售出狀態。 | FR-03／D3／TC-06 |
+| 5 | 賣家在「我的刊登」修改商品資訊，確認詳情更新後移除該筆展示商品。 | FR-04／D2／TC-07 |
+
+若要補充異常情境，可示範缺少名稱或輸入負價時無法送出（TC-03）。斷線案例可在商品清單載入時模擬 API 暫時無法回應，待 API 恢復後按「重新連線」（NFR-01／D2／TC-08）。
 
 ## 功能
 
@@ -18,6 +45,10 @@ py server.py
 - 手機媒體：商品與聊天欄位支援手機拍照及從相簿選取照片／影片；商品媒體上限 80 MB。
 - 商品搜尋、分類、價格排序、收藏、刊登、編輯、刪除與交易狀態管理。
 - 商品、訊息和媒體存在 `data/marketplace.sqlite3` 與 `uploads/`。
+
+## 系統架構
+
+瀏覽器載入 HTML、CSS、JavaScript，透過 HTTP 與 Flask API 溝通。Flask 將商品和留言存入 SQLite，將照片與影片存入 `uploads/`。商品、訊息收件匣及上傳分別由 `/api/products`、`/api/chats/<product_id>`、`/api/inbox`、`/api/upload` 處理。儲存完成後，前端才更新商品畫面。
 
 ## 專題原型的範圍
 

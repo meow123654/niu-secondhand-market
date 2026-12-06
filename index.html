@@ -29,6 +29,11 @@
       <div class="toolbar"><label class="search-box"><span aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="搜尋課本、檯燈、生活好物..." aria-label="搜尋商品"><kbd>/</kbd></label><button class="filter-btn" id="filter-toggle">☷ <span>篩選</span></button><button class="my-listings-btn" id="my-listings-toggle">我的刊登 <span>↗</span></button></div>
       <div class="filter-row" id="filter-row"><div class="category-list" id="category-list" role="group" aria-label="商品分類"></div><label class="sort-select">排序 <select id="sort-select" aria-label="商品排序"><option value="latest">最新上架</option><option value="price-low">價格由低到高</option><option value="price-high">價格由高到低</option></select></label></div>
       <section class="department-board" aria-label="依科系逛市集"><div class="department-board-head"><div><span class="eyebrow">YOUR CAMPUS, YOUR BOARD</span><h3>依科系逛逛 <span>✳</span></h3></div><span class="department-hint">課本和好物，各系自己找</span></div><div id="department-list" class="department-list"></div></section>
+      <div class="market-connection" id="market-connection" hidden>
+        <span id="market-connection-text" role="status"></span>
+        <button type="button" id="market-retry" hidden>重新連線</button>
+        <a id="market-local-link" href="http://127.0.0.1:8000/" hidden>開啟本機聊天版</a>
+      </div>
       <div class="result-line"><span id="result-count">正在載入商品…</span><button class="clear-filters hidden" id="clear-filters">清除篩選 ×</button></div>
       <div class="product-grid" id="product-grid" aria-live="polite"></div>
       <div class="empty-state hidden" id="empty-state"><span>🧺</span><h3>這裡還沒有符合的好物</h3><p>換個關鍵字或分類，再找找看吧。</p><button id="empty-reset">清除條件</button></div>

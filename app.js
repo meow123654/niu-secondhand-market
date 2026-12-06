@@ -12,34 +12,381 @@ const SEED=[
  {id:'p7',title:'工程數學習題詳解',price:150,category:'教科書',condition:'有使用痕跡',seller:'蔡同學',contact:'tsai.student@niu.edu.tw',location:'綜合教學大樓',description:'工程數學課程使用，附習題解答，部分頁面有筆記和畫線，售出後可面交確認。',image:'https://images.unsplash.com/photo-1509228468518-180dd4864904?auto=format&fit=crop&w=750&q=82',emoji:'📝',status:'reserved',createdAt:Date.now()-1000*60*60*24,department:'150042',ownerId:'seller-p7'},
  {id:'p8',title:'香氛小植栽・虎尾蘭',price:120,category:'生活用品',condition:'保存良好',seller:'周同學',contact:'chou.student@niu.edu.tw',location:'學生活動中心',description:'好照顧的小盆栽，盆器一起送。適合放在書桌或宿舍窗邊。',image:'https://images.unsplash.com/photo-1485955900006-10f4d324d411?auto=format&fit=crop&w=750&q=82',emoji:'🪴',status:'available',createdAt:Date.now()-1000*60*60*30,department:'150122',ownerId:'seller-p8'}
 ];
-const state={products:[],user:null,category:'全部',department:'全部',query:'',sort:'latest',favorites:new Set(JSON.parse(localStorage.getItem('niu_favorites')||'[]')),myOnly:false,favoriteOnly:false,editingId:null,server:false,chatTimer:null};
+function readStorage(key, fallback){
+  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
+  catch { return fallback; }
+}
+function writeStorage(key, value){
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch { return false; }
+}
+const localDemo=location.protocol==='file:';
+const savedUser=readStorage('niu_user',null);
+const savedFavorites=readStorage('niu_favorites',[]);
+const state={
+  products:[], user:typeof savedUser?.name==='string' && savedUser.name.trim() &&
+    typeof savedUser.id==='string' && typeof savedUser.email==='string' ? savedUser : null,
+  category:'全部', department:'全部', query:'', sort:'latest',
+  favorites:new Set(Array.isArray(savedFavorites)?savedFavorites:[]),
+  myOnly:false, favoriteOnly:false, editingId:null, connection:'loading', chatTimer:null
+};
+const maxMediaBytes=80*1024*1024;
+const mediaAccept='.jpg,.jpeg,.png,.webp,.gif,.mp4,.webm,.mov';
 const $=s=>document.querySelector(s),grid=$('#product-grid'),backdrop=$('#modal-backdrop'),modalContent=$('#modal-content');
 const escapeHtml=(s='')=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const deptName=code=>DEPARTMENTS.find(d=>d[0]===code)?.[1]||'全校好物';
-async function api(path,options={}){const r=await fetch(path,{headers:{'Content-Type':'application/json',...(options.headers||{})},...options});if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||'連線暫時中斷');return r.status===204?null:r.json()}
-async function load(){state.user=JSON.parse(localStorage.getItem('niu_user')||'null');try{state.products=await api('/api/products');state.server=true;if(!state.products.length){for(const p of SEED)await api('/api/products',{method:'POST',body:JSON.stringify(p)});state.products=await api('/api/products')}}catch{state.server=false;try{state.products=JSON.parse(localStorage.getItem('niu_products'))||SEED}catch{state.products=SEED}if(!localStorage.getItem('niu_products'))localStorage.setItem('niu_products',JSON.stringify(SEED));}renderUser();renderCategories();renderDepartments();render()}
-function save(){localStorage.setItem('niu_products',JSON.stringify(state.products))}
-async function syncProduct(p){save();if(state.server)try{await api('/api/products',{method:'POST',body:JSON.stringify(p)})}catch(e){toast(e.message)}}
+async function api(path, options={}){
+  const headers=new Headers(options.headers);
+  if(typeof options.body==='string') headers.set('Content-Type','application/json');
+  let response;
+  try{
+    const signal=options.signal||(!options.method?AbortSignal.timeout(10000):undefined);
+    response=await fetch(path,{...options,headers,signal});
+  }catch{
+    throw new Error('連線暫時中斷，請稍後再試。');
+  }
+  if(response.status===204) return null;
+  const data=await response.json().catch(()=>null);
+  if(!response.ok||data===null){
+    const error=new Error(data?.error||'伺服器目前無法回應，請稍後再試。');
+    error.status=response.status;
+    throw error;
+  }
+  return data;
+}
+function setConnection(connection){
+  state.connection=connection;
+  const panel=$('#market-connection'), retry=$('#market-retry');
+  panel.hidden=connection==='ready';
+  retry.hidden=connection!=='error';
+  $('#market-local-link').hidden=connection!=='local';
+  $('#market-connection-text').textContent={
+    loading:'正在連線至市集…',
+    error:'無法連線至市集。重新連線後才能刊登或收發訊息。',
+    local:'單機展示：刊登只會儲存在這個瀏覽器。聊天請從伺服器網址開啟。'
+  }[connection]||'';
+}
+function canWrite(){
+  if(state.connection==='ready'||state.connection==='local') return true;
+  toast(state.connection==='loading'?'商品正在載入，請稍候。':'請先重新連線至市集。');
+  return false;
+}
+async function load(){
+  if(localDemo){
+    const products=readStorage('niu_products',SEED);
+    state.products=Array.isArray(products)?products.filter(p=>typeof p?.id==='string'&&typeof p.seller==='string'):SEED;
+    setConnection('local');
+  }else{
+    setConnection('loading');
+    try {
+      let products=await api('/api/products');
+      if(!Array.isArray(products)) throw new Error('商品列表格式錯誤');
+      if(!products.length){
+        for(const product of SEED) await api('/api/products',{method:'POST',body:JSON.stringify(product)});
+        products=await api('/api/products');
+        if(!Array.isArray(products)) throw new Error('商品列表格式錯誤');
+      }
+      state.products=products;
+      setConnection('ready');
+    }catch{
+      setConnection('error');
+    }
+  }
+  render();
+}
+async function commitProducts(update,persist){
+  if(state.connection==='ready') await persist();
+  else if(state.connection!=='local') throw new Error('請先重新連線至市集。');
+  const products=update(state.products);
+  if(localDemo&&!writeStorage('niu_products',products)){
+    throw new Error('無法儲存在這個瀏覽器，請確認可用空間或瀏覽器設定。');
+  }
+  state.products=products;
+}
+async function syncProduct(product){
+  const update = products => products.some(p => p.id === product.id)
+    ? products.map(p => p.id === product.id ? product : p)
+    : [product, ...products];
+  await commitProducts(update, () => api('/api/products', {
+    method: 'POST', body: JSON.stringify(product)
+  }));
+}
 function renderUser(){$('#login-open').classList.toggle('hidden',!!state.user);$('#user-avatar').classList.toggle('hidden',!state.user);if(state.user){$('#user-avatar').textContent=state.user.name.slice(0,1);$('#user-avatar').title=state.user.name}}
 function renderCategories(){$('#category-list').innerHTML=CATEGORIES.map(c=>`<button class="category-chip ${state.category===c?'active':''}" data-category="${c}">${c}</button>`).join('')}
 function renderDepartments(){$('#department-list').innerHTML=`<button class="department-chip ${state.department==='全部'?'active':''}" data-department="全部">全校 <small>全部科系</small></button>`+DEPARTMENTS.map(([id,name])=>`<button class="department-chip ${state.department===id?'active':''}" data-department="${id}"><span>${name}</span><small>${id}</small></button>`).join('')}
 function visibleProducts(){let arr=state.products.filter(p=>(!state.myOnly&&(!state.favoriteOnly||state.favorites.has(p.id))||state.myOnly&&state.user&&p.ownerId===state.user.id)&&(state.department==='全部'||p.department===state.department)&&(state.category==='全部'||p.category===state.category)&&(!state.query||`${p.title} ${p.description} ${p.category} ${deptName(p.department)}`.toLowerCase().includes(state.query.toLowerCase())));if(state.sort==='price-low')arr.sort((a,b)=>a.price-b.price);else if(state.sort==='price-high')arr.sort((a,b)=>b.price-a.price);else arr.sort((a,b)=>b.createdAt-a.createdAt);return arr}
 function mediaMarkup(p,cls=''){if(p.mediaType==='video')return `<video class="${cls}" src="${escapeHtml(p.image)}" muted playsinline controls preload="metadata"></video>`;return `<img class="${cls}" src="${escapeHtml(p.image||'')}" alt="${escapeHtml(p.title)}" loading="lazy" onerror="this.style.display='none'">`}
-function render(){const arr=visibleProducts();grid.innerHTML=arr.map(p=>`<article class="product-card" data-open="${escapeHtml(p.id)}" tabindex="0" aria-label="查看商品：${escapeHtml(p.title)}"><div class="product-image"><div class="image-fallback">${p.emoji||'📦'}</div>${mediaMarkup(p)}<span class="product-badge">${p.status==='reserved'?'已預訂':escapeHtml(p.category)}</span><button class="favorite-btn ${state.favorites.has(p.id)?'selected':''}" data-fav="${escapeHtml(p.id)}" aria-label="加入或取消收藏">${state.favorites.has(p.id)?'♥':'♡'}</button>${p.status==='sold'?'<div class="sold-overlay">SOLD OUT</div>':''}</div><div class="product-info"><div class="product-meta"><span>${escapeHtml(p.location||'校園面交')}</span><span class="condition">${escapeHtml(p.condition)}</span></div><h3 class="product-title">${escapeHtml(p.title)}</h3><div class="product-dept">${escapeHtml(deptName(p.department))}</div><div class="product-bottom"><span class="product-price"><small>NT$</small>${Number(p.price).toLocaleString()}</span><span class="seller-mini"><span class="seller-dot">${escapeHtml(p.seller.slice(0,1))}</span>${escapeHtml(p.seller)}</span></div></div></article>`).join('');$('#result-count').textContent=`${deptName(state.department)}・找到 ${arr.length} 件好物` ;$('#empty-state').classList.toggle('hidden',arr.length>0);grid.classList.toggle('hidden',arr.length===0);$('#clear-filters').classList.toggle('hidden',!state.query&&state.category==='全部'&&state.department==='全部'&&!state.myOnly&&!state.favoriteOnly)}
+function render(){const arr=visibleProducts();grid.innerHTML=arr.map(p=>`<article class="product-card" data-open="${escapeHtml(p.id)}" tabindex="0" aria-label="查看商品：${escapeHtml(p.title)}"><div class="product-image"><div class="image-fallback">${escapeHtml(p.emoji||'📦')}</div>${mediaMarkup(p)}<span class="product-badge">${p.status==='reserved'?'已預訂':escapeHtml(p.category)}</span><button class="favorite-btn ${state.favorites.has(p.id)?'selected':''}" data-fav="${escapeHtml(p.id)}" aria-label="加入或取消收藏">${state.favorites.has(p.id)?'♥':'♡'}</button>${p.status==='sold'?'<div class="sold-overlay">SOLD OUT</div>':''}</div><div class="product-info"><div class="product-meta"><span>${escapeHtml(p.location||'校園面交')}</span><span class="condition">${escapeHtml(p.condition)}</span></div><h3 class="product-title">${escapeHtml(p.title)}</h3><div class="product-dept">${escapeHtml(deptName(p.department))}</div><div class="product-bottom"><span class="product-price"><small>NT$</small>${Number(p.price).toLocaleString()}</span><span class="seller-mini"><span class="seller-dot">${escapeHtml(p.seller.slice(0,1))}</span>${escapeHtml(p.seller)}</span></div></div></article>`).join('');$('#result-count').textContent=`${deptName(state.department)}・找到 ${arr.length} 件好物` ;$('#empty-state').classList.toggle('hidden',arr.length>0||['loading','error'].includes(state.connection));grid.classList.toggle('hidden',arr.length===0);$('#clear-filters').classList.toggle('hidden',!state.query&&state.category==='全部'&&state.department==='全部'&&!state.myOnly&&!state.favoriteOnly)}
 function toast(msg){const el=$('#toast');el.textContent=msg;el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),2600)}
-function openModal(html){clearInterval(state.chatTimer);modalContent.innerHTML=html;backdrop.classList.remove('hidden');document.body.style.overflow='hidden';$('#modal-close').focus()}
-function closeModal(){clearInterval(state.chatTimer);backdrop.classList.add('hidden');document.body.style.overflow='';state.editingId=null}
+function openModal(html){
+  clearInterval(state.chatTimer);
+  modalContent.innerHTML=html;
+  backdrop.classList.remove('hidden');
+  document.body.style.overflow='hidden';
+  $('#modal-close').focus();
+}
+function closeModal(){
+  clearInterval(state.chatTimer);
+  backdrop.classList.add('hidden');
+  modalContent.replaceChildren();
+  document.body.style.overflow='';
+  state.editingId=null;
+}
+function mediaPicker(id, inputClass=''){
+  return `<div class="media-picker ${inputClass}">
+    <label>選擇照片或影片<input id="${id}" type="file" name="media" accept="${mediaAccept}"></label>
+    <label>拍照<input id="${id}-camera" type="file" name="media" accept="image/*" capture="environment"></label>
+    <span class="media-selection" aria-live="polite" hidden></span>
+  </div>`;
+}
+function selectedMedia(form){
+  return [...form.querySelectorAll('input[name=media]')].find(input=>input.files.length)?.files[0];
+}
+async function uploadMedia(file){
+  if(state.connection!=='ready') throw new Error('上傳需要連線至市集伺服器。');
+  if(file.size===0) throw new Error('檔案是空的，請重新選擇。');
+  if(file.size>maxMediaBytes) throw new Error('檔案超過 80 MB，請先壓縮後再上傳。');
+  const form=new FormData();
+  form.append('file',file);
+  return api('/api/upload',{method:'POST',body:form});
+}
 function askLogin(){toast('請先登入，再刊登商品或傳送訊息。');openLogin()}
 function openLogin(){openModal(`<h2 id="modal-title">加入宜大拾物</h2><p class="modal-intro">選擇自己的科系，看看系上同學分享的課本與好物。</p><div class="demo-login"><strong>課程展示版登入</strong><p>這是展示帳號，未串接學校單一登入。使用同一個網站位址的同學可以共用商品與聊天資料。</p></div><form id="login-form"><div class="field"><label for="login-name">你的稱呼</label><input id="login-name" name="name" placeholder="例如：林同學" required maxlength="20"></div><div class="field"><label for="login-email">校園信箱</label><input id="login-email" name="email" type="email" placeholder="student@niu.edu.tw" required></div><div class="field"><label for="login-department">所屬科系</label><select id="login-department" name="department" required>${DEPARTMENTS.map(([id,n])=>`<option value="${id}">${id}・${n}</option>`).join('')}</select></div><button class="form-submit">進入校園市集</button></form>`)}
-function listingForm(p={}){const edit=!!p.id;openModal(`<h2 id="modal-title">${edit?'編輯商品':'刊登一件好物'}</h2><p class="modal-intro">課本會出現在所屬科系版，其他好物也可選擇科系曝光。</p><form id="listing-form"><div class="form-grid"><div class="field full"><label for="item-title">商品名稱 *</label><input id="item-title" name="title" value="${escapeHtml(p.title||'')}" placeholder="例如：普通物理學（上）第 12 版" required maxlength="60"></div><div class="field"><label for="item-price">售價（NT$）*</label><input id="item-price" name="price" type="number" min="0" value="${p.price??''}" placeholder="300" required></div><div class="field"><label for="item-category">商品分類 *</label><select id="item-category" name="category" required>${CATEGORIES.slice(1).map(c=>`<option ${p.category===c?'selected':''}>${c}</option>`).join('')}</select></div><div class="field full"><label for="item-department">所屬科系版 *</label><select id="item-department" name="department">${DEPARTMENTS.map(([id,n])=>`<option value="${id}" ${(p.department||state.user?.department)===id?'selected':''}>${id}・${n}</option>`).join('')}</select></div><div class="field"><label for="item-condition">商品狀況</label><select id="item-condition" name="condition">${['近全新','保存良好','功能正常','有使用痕跡'].map(c=>`<option ${p.condition===c?'selected':''}>${c}</option>`).join('')}</select></div><div class="field"><label for="item-location">面交地點</label><input id="item-location" name="location" value="${escapeHtml(p.location||'')}" placeholder="例如：圖書館一樓"></div><div class="field full"><label for="item-description">商品介紹</label><textarea id="item-description" name="description" placeholder="補充商品狀況、使用時間或面交方式...">${escapeHtml(p.description||'')}</textarea></div><div class="field full"><label for="item-media">拍照或選擇照片／影片</label><input id="item-media" name="media" type="file" accept="image/*,video/*" capture="environment"><small class="upload-hint">手機可開啟相機拍攝；支援照片與影片，單檔上限 80 MB。</small><input id="item-image" name="image" type="url" value="${escapeHtml(p.image&& !p.image.startsWith('/uploads/')?p.image:'')}" placeholder="或貼上既有圖片網址"></div></div><p class="form-note">刊登即表示同意與買家於校園內自行約定面交。請勿刊登違法或危險物品。</p><button type="submit" class="form-submit">${edit?'儲存修改':'刊登商品'}</button></form>`);state.editingId=p.id||null}
-function openDetail(id){const p=state.products.find(x=>x.id===id);if(!p)return;const owned=state.user&&p.ownerId===state.user.id;openModal(`<div class="detail-hero"><div class="image-fallback">${p.emoji||'📦'}</div>${mediaMarkup(p)}</div><span class="detail-category">${escapeHtml(deptName(p.department))}・${escapeHtml(p.category)}・${escapeHtml(p.condition)}・${p.status==='reserved'?'已預訂':p.status==='sold'?'已售出':'販售中'}</span><h2 id="modal-title" class="detail-title">${escapeHtml(p.title)}</h2><div class="detail-price">NT$ ${Number(p.price).toLocaleString()}</div><p class="detail-desc">${escapeHtml(p.description||'賣家尚未補充商品說明。')}</p><div class="detail-seller"><span class="seller-dot">${escapeHtml(p.seller.slice(0,1))}</span><span>${escapeHtml(p.seller)}<small>${escapeHtml(deptName(p.department))}・面交：${escapeHtml(p.location||'另行約定')}</small></span></div>${owned?`<div class="detail-actions"><button data-edit="${p.id}">編輯商品</button><button data-status="${p.id}">${p.status==='available'?'標記為已預訂':p.status==='reserved'?'標記為已售出':'重新上架'}</button></div>`:`<button class="detail-contact" data-chat="${p.id}">💬 傳訊息給賣家</button><div class="detail-actions"><button data-fav="${p.id}">${state.favorites.has(p.id)?'♥ 已收藏':'♡ 加入收藏'}</button><button data-copy="${p.id}">複製聯絡信箱</button></div>`}`)}
-async function openChat(productId){if(!state.user){askLogin();return}const p=state.products.find(x=>x.id===productId);if(!p)return;openModal(`<h2 id="modal-title">💬 和 ${escapeHtml(p.seller)} 聊聊</h2><p class="modal-intro chat-subtitle">${escapeHtml(p.title)}・${escapeHtml(deptName(p.department))}版</p><div class="chat-messages" id="chat-messages"><p class="chat-loading">載入對話中…</p></div><form id="chat-form" data-product="${escapeHtml(productId)}"><div class="chat-compose"><label class="chat-attach" title="拍照或選取照片、影片">＋<input id="chat-media" type="file" accept="image/*,video/*" capture="environment"></label><input id="chat-text" name="body" maxlength="2000" placeholder="輸入訊息…" autocomplete="off"><button class="chat-send">傳送</button></div><small class="upload-hint">手機可直接拍照；支援照片和影片。</small></form>`);await refreshChat(productId);state.chatTimer=setInterval(()=>refreshChat(productId),2500)}
-async function refreshChat(productId){if(!state.server)return;try{const messages=await api(`/api/chats/${encodeURIComponent(productId)}`),box=$('#chat-messages');if(!box)return;const oldHeight=box.scrollHeight,atBottom=box.scrollTop+box.clientHeight>=oldHeight-40;box.innerHTML=messages.length?messages.map(m=>`<div class="chat-message ${m.sender_id===state.user?.id?'mine':''}"><div class="chat-who">${escapeHtml(m.sender_name)}${m.sender_department?`・${escapeHtml(deptName(m.sender_department))}`:''}</div>${m.body?`<p>${escapeHtml(m.body)}</p>`:''}${m.media_url?(m.media_type==='video'?`<video src="${escapeHtml(m.media_url)}" controls playsinline></video>`:`<img src="${escapeHtml(m.media_url)}" alt="聊天圖片">`):''}<time>${new Date(m.created_at).toLocaleString('zh-TW',{hour:'2-digit',minute:'2-digit'})}</time></div>`).join(''):'<div class="chat-empty">先打聲招呼，約好校園面交吧 👋</div>';if(atBottom||messages.at(-1)?.sender_id===state.user?.id)box.scrollTop=box.scrollHeight}catch{}}
-async function openInbox(){if(!state.user){askLogin();return}if(!state.server){toast('啟動 Flask 伺服器後即可使用跨裝置訊息。');return}openModal(`<h2 id="modal-title">訊息收件匣</h2><p class="modal-intro">商品問題和面交細節，都在這裡接續聊。</p><div id="inbox-list" class="inbox-list"><p class="chat-loading">正在載入對話…</p></div>`);try{const rooms=await api(`/api/inbox?user_id=${encodeURIComponent(state.user.id)}`),list=$('#inbox-list');if(!list)return;list.innerHTML=rooms.length?rooms.map(r=>`<button class="inbox-row" data-inbox-chat="${escapeHtml(r.id)}"><span class="inbox-thumb">${r.image?`<img src="${escapeHtml(r.image)}" alt="">`:'🛍️'}</span><span class="inbox-copy"><strong>${escapeHtml(r.title)}</strong><small>${escapeHtml(deptName(r.department))}・${escapeHtml(r.last_text||'已分享媒體')}</small></span><span class="inbox-arrow">›</span></button>`).join(''):'<div class="chat-empty">還沒有對話。到商品頁點「傳訊息給賣家」開始聊聊。</div>'}catch(err){toast(err.message)}}
-function myListings(){if(!state.user){askLogin();return}state.myOnly=true;state.favoriteOnly=false;render();$('#market').scrollIntoView({behavior:'smooth'});toast('已篩選你的刊登商品。')}
-document.addEventListener('click',async e=>{const inbox=e.target.closest('[data-inbox-chat]');if(inbox){await openChat(inbox.dataset.inboxChat);return}const dept=e.target.closest('[data-department]');if(dept){state.department=dept.dataset.department;state.myOnly=false;renderDepartments();render();return}const cat=e.target.closest('[data-category]');if(cat){state.category=cat.dataset.category;state.myOnly=false;state.favoriteOnly=false;renderCategories();render();return}const fav=e.target.closest('[data-fav]');if(fav){e.stopPropagation();const id=fav.dataset.fav;state.favorites.has(id)?state.favorites.delete(id):state.favorites.add(id);localStorage.setItem('niu_favorites',JSON.stringify([...state.favorites]));render();if(!backdrop.classList.contains('hidden'))openDetail(id);return}const chat=e.target.closest('[data-chat]');if(chat){await openChat(chat.dataset.chat);return}const open=e.target.closest('[data-open]');if(open){openDetail(open.dataset.open);return}const edit=e.target.closest('[data-edit]');if(edit){listingForm(state.products.find(x=>x.id===edit.dataset.edit));return}const status=e.target.closest('[data-status]');if(status){const p=state.products.find(x=>x.id===status.dataset.status);p.status=p.status==='available'?'reserved':p.status==='reserved'?'sold':'available';syncProduct(p);render();openDetail(p.id);toast('商品狀態已更新。');return}const copy=e.target.closest('[data-copy]');if(copy){const p=state.products.find(x=>x.id===copy.dataset.copy);navigator.clipboard?.writeText(p.contact).then(()=>toast('已複製賣家信箱。')).catch(()=>toast('賣家信箱：'+p.contact));return}const rowEdit=e.target.closest('[data-row-edit]');if(rowEdit){listingForm(state.products.find(x=>x.id===rowEdit.dataset.rowEdit));return}const del=e.target.closest('[data-delete]');if(del){if(!confirm('確定刪除這件商品？'))return;const id=del.dataset.delete;state.products=state.products.filter(p=>p.id!==id);save();if(state.server)api(`/api/products/${encodeURIComponent(id)}`,{method:'DELETE'}).catch(err=>toast(err.message));showMyListingsModal();render();toast('商品已刪除。');return}if(e.target.id==='modal-sell')listingForm()});
-function showMyListingsModal(){if(!state.user){askLogin();return}const mine=state.products.filter(p=>p.ownerId===state.user.id);openModal(`<h2 id="modal-title">我的刊登</h2><p class="modal-intro">集中管理你刊登的校園好物。</p>${mine.length?mine.map(p=>`<div class="my-card-row">${mediaMarkup(p,'my-card-thumb')}<div class="my-card-copy"><strong>${escapeHtml(p.title)}</strong><small>NT$ ${Number(p.price).toLocaleString()}・${p.status==='available'?'販售中':p.status==='reserved'?'已預訂':'已售出'}</small></div><div class="row-actions"><button data-row-edit="${p.id}">編輯</button><button data-delete="${p.id}">刪除</button></div></div>`).join(''):'<p class="modal-intro">你還沒有刊登商品，刊登後會出現在你所屬科系版。</p>'}<button class="form-submit" id="modal-sell" style="margin-top:18px">＋ 刊登新商品</button>`)}
-$('#search-input').addEventListener('input',e=>{state.query=e.target.value;state.myOnly=false;render()});$('#sort-select').addEventListener('change',e=>{state.sort=e.target.value;render()});$('#sell-open').addEventListener('click',()=>state.user?listingForm():askLogin());$('#login-open').addEventListener('click',openLogin);$('#user-avatar').addEventListener('click',()=>{if(confirm('要登出宜大拾物嗎？')){localStorage.removeItem('niu_user');state.user=null;state.myOnly=false;renderUser();render();toast('已登出。')}});$('#my-listings-toggle').addEventListener('click',showMyListingsModal);$('#favorites-toggle').addEventListener('click',()=>{state.favoriteOnly=!state.favoriteOnly;state.myOnly=false;state.department='全部';renderDepartments();render();$('#market').scrollIntoView({behavior:'smooth'});toast(state.favoriteOnly?'已顯示收藏商品。':'已顯示全部商品。')});$('#filter-toggle').addEventListener('click',()=>$('#filter-row').classList.toggle('hidden'));$('#clear-filters').addEventListener('click',resetFilters);$('#empty-reset').addEventListener('click',resetFilters);function resetFilters(){state.query='';state.category='全部';state.department='全部';state.myOnly=false;state.favoriteOnly=false;$('#search-input').value='';renderCategories();renderDepartments();render()}
+function listingForm(p={}){const edit=!!p.id;openModal(`<h2 id="modal-title">${edit?'編輯商品':'刊登一件好物'}</h2><p class="modal-intro">課本會出現在所屬科系版，其他好物也可選擇科系曝光。</p><form id="listing-form"><div class="form-grid"><div class="field full"><label for="item-title">商品名稱 *</label><input id="item-title" name="title" value="${escapeHtml(p.title||'')}" placeholder="例如：普通物理學（上）第 12 版" required maxlength="60"></div><div class="field"><label for="item-price">售價（NT$）*</label><input id="item-price" name="price" type="number" min="0" value="${p.price??''}" placeholder="300" required></div><div class="field"><label for="item-category">商品分類 *</label><select id="item-category" name="category" required>${CATEGORIES.slice(1).map(c=>`<option ${p.category===c?'selected':''}>${c}</option>`).join('')}</select></div><div class="field full"><label for="item-department">所屬科系版 *</label><select id="item-department" name="department">${DEPARTMENTS.map(([id,n])=>`<option value="${id}" ${(p.department||state.user?.department)===id?'selected':''}>${id}・${n}</option>`).join('')}</select></div><div class="field"><label for="item-condition">商品狀況</label><select id="item-condition" name="condition">${['近全新','保存良好','功能正常','有使用痕跡'].map(c=>`<option ${p.condition===c?'selected':''}>${c}</option>`).join('')}</select></div><div class="field"><label for="item-location">面交地點</label><input id="item-location" name="location" value="${escapeHtml(p.location||'')}" placeholder="例如：圖書館一樓"></div><div class="field full"><label for="item-description">商品介紹</label><textarea id="item-description" name="description" placeholder="補充商品狀況、使用時間或面交方式...">${escapeHtml(p.description||'')}</textarea></div><div class="field full">${mediaPicker('item-media')}<small class="upload-hint">照片支援 JPG、PNG、WebP、GIF，影片支援 MP4、WebM、MOV。單檔上限 80 MB。</small><input id="item-image" name="image" type="url" value="${escapeHtml(p.image&& !p.image.startsWith('/uploads/')?p.image:'')}" placeholder="或貼上既有圖片網址"></div></div><p class="form-note">刊登即表示同意與買家於校園內自行約定面交。請勿刊登違法或危險物品。</p><button type="submit" class="form-submit">${edit?'儲存修改':'刊登商品'}</button></form>`);state.editingId=p.id||null}
+function openDetail(id){const p=state.products.find(x=>x.id===id);if(!p)return;const owned=state.user&&p.ownerId===state.user.id;openModal(`<div class="detail-hero"><div class="image-fallback">${escapeHtml(p.emoji||'📦')}</div>${mediaMarkup(p)}</div><span class="detail-category">${escapeHtml(deptName(p.department))}・${escapeHtml(p.category)}・${escapeHtml(p.condition)}・${p.status==='reserved'?'已預訂':p.status==='sold'?'已售出':'販售中'}</span><h2 id="modal-title" class="detail-title">${escapeHtml(p.title)}</h2><div class="detail-price">NT$ ${Number(p.price).toLocaleString()}</div><p class="detail-desc">${escapeHtml(p.description||'賣家尚未補充商品說明。')}</p><div class="detail-seller"><span class="seller-dot">${escapeHtml(p.seller.slice(0,1))}</span><span>${escapeHtml(p.seller)}<small>${escapeHtml(deptName(p.department))}・面交：${escapeHtml(p.location||'另行約定')}</small></span></div>${owned?`<div class="detail-actions"><button data-edit="${escapeHtml(p.id)}">編輯商品</button><button data-status="${escapeHtml(p.id)}">${p.status==='available'?'標記為已預訂':p.status==='reserved'?'標記為已售出':'重新上架'}</button></div>`:`<button class="detail-contact" data-chat="${escapeHtml(p.id)}">💬 傳訊息給賣家</button><div class="detail-actions"><button data-fav="${escapeHtml(p.id)}">${state.favorites.has(p.id)?'♥ 已收藏':'♡ 加入收藏'}</button><button data-copy="${escapeHtml(p.id)}">複製聯絡信箱</button></div>`}`)}
+function canUseChat(){
+  if(!canWrite()) return false;
+  if(localDemo){
+    closeModal();
+    const link=$('#market-local-link');
+    link.scrollIntoView({block:'center'});
+    link.focus({preventScroll:true});
+    toast('請點「開啟本機聊天版」，再登入收發訊息。');
+    return false;
+  }
+  return true;
+}
+function openChat(productId, productSummary){
+  if(!state.user){askLogin();return;}
+  if(!canUseChat()) return;
+  const product=productSummary||state.products.find(item=>item.id===productId);
+  if(!product){toast('找不到這件商品，請重新整理。');return;}
+  openModal(`<h2 id="modal-title">${product.ownerId===state.user.id?'商品對話':'和 '+escapeHtml(product.seller)+' 聊聊'}</h2>
+    <p class="modal-intro chat-subtitle">${escapeHtml(product.title)}・${escapeHtml(deptName(product.department))}版</p>
+    <p id="chat-connection" class="upload-hint" role="status" hidden></p>
+    <div class="chat-messages" id="chat-messages"><p class="chat-loading">載入對話中…</p></div>
+    <form id="chat-form" data-product="${escapeHtml(productId)}">
+      <div class="chat-compose"><input id="chat-text" name="body" aria-label="訊息" maxlength="2000" placeholder="輸入訊息…" autocomplete="off">
+      <button class="chat-send" type="submit">傳送</button></div>
+      ${mediaPicker('chat-media','chat-media-picker')}
+    </form>`);
+  const form=$('#chat-form'), box=$('#chat-messages'), notice=$('#chat-connection');
+  const userId=state.user.id;
+  let messageIds=null, pending=false;
+  form.refreshMessages=async()=>{
+    if(pending||!form.isConnected) return;
+    pending=true;
+    try{
+      const messages=await api('/api/chats/'+encodeURIComponent(productId));
+      if(!form.isConnected) return;
+      notice.hidden=true;
+      const ids=messages.map(message=>message.id);
+      const prefix=messageIds&&messageIds.length<=ids.length&&messageIds.every((id,i)=>id===ids[i]);
+      const start=prefix?messageIds.length:0;
+      if(prefix&&start===ids.length) return;
+      const atBottom=box.scrollTop+box.clientHeight>=box.scrollHeight-40;
+      if(start===0) box.replaceChildren();
+      if(messages.length){
+        box.insertAdjacentHTML('beforeend',messages.slice(start).map(m=>chatMessage(m,userId)).join(''));
+      }else{
+        box.innerHTML='<div class="chat-empty">先打聲招呼，約好校園面交吧。</div>';
+      }
+      if(atBottom||messages.at(-1)?.sender_id===userId) box.scrollTop=box.scrollHeight;
+      messageIds=ids;
+  }catch(err){
+      if(form.isConnected){
+        if(!messageIds) box.replaceChildren();
+        if(err.status===404){
+          clearInterval(state.chatTimer);
+          form.hidden=true;
+          notice.textContent='商品已移除，無法繼續對話。';
+        }else{
+          notice.textContent='暫時無法載入對話，系統會自動重試。';
+        }
+        notice.hidden=false;
+      }
+    }finally{pending=false;}
+  };
+  state.chatTimer=setInterval(form.refreshMessages,2500);
+  void form.refreshMessages();
+}
+function chatMessage(message,userId){
+  const m=message;
+  const media=m.media_url?m.media_type==='video'
+    ?`<video src="${escapeHtml(m.media_url)}" controls playsinline preload="metadata"></video>`
+    :`<img src="${escapeHtml(m.media_url)}" alt="聊天圖片">`:'';
+  return `<div class="chat-message ${m.sender_id===userId?'mine':''}">
+    <div class="chat-who">${escapeHtml(m.sender_name)}${m.sender_department?'・'+escapeHtml(deptName(m.sender_department)):''}</div>
+    ${m.body?`<p>${escapeHtml(m.body)}</p>`:''}${media}
+    <time>${new Date(m.created_at).toLocaleTimeString('zh-TW',{hour:'2-digit',minute:'2-digit'})}</time></div>`;
+}
+async function openInbox(){
+  if(!state.user){askLogin();return;}
+  if(!canUseChat()) return;
+  openModal('<h2 id="modal-title">訊息收件匣</h2><p class="modal-intro">選擇商品來閱讀對話。</p><div id="inbox-list" class="inbox-list"><p class="chat-loading">正在載入對話…</p></div>');
+  const list=$('#inbox-list');
+  try{
+    const rooms=await api('/api/inbox?user_id='+encodeURIComponent(state.user.id));
+    if(!list.isConnected) return;
+    list.innerHTML=rooms.length?rooms.map(room=>`<button class="inbox-row" data-inbox-chat="${escapeHtml(room.id)}">
+      <span class="inbox-thumb">${room.image&&room.mediaType!=='video'?`<img src="${escapeHtml(room.image)}" alt="">`:'🛍️'}</span>
+      <span class="inbox-copy"><strong>${escapeHtml(room.title)}</strong><small>${escapeHtml(deptName(room.department))}・${escapeHtml(room.last_text||'已分享媒體')}</small></span>
+      <span class="inbox-arrow">›</span></button>`).join(''):'<div class="chat-empty">還沒有對話。到商品頁點「傳訊息給賣家」開始聊聊。</div>';
+    const products=new Map(rooms.map(room=>[room.id,room]));
+    list.addEventListener('click',event=>{
+      const button=event.target.closest('[data-inbox-chat]');
+      if(button) openChat(button.dataset.inboxChat,products.get(button.dataset.inboxChat));
+    });
+  }catch(err){
+    if(list.isConnected) list.textContent=err.message;
+  }
+}
+document.addEventListener('click',async e=>{const dept=e.target.closest('[data-department]');if(dept){state.department=dept.dataset.department;state.myOnly=false;renderDepartments();render();return}const cat=e.target.closest('[data-category]');if(cat){state.category=cat.dataset.category;state.myOnly=false;state.favoriteOnly=false;renderCategories();render();return}const fav=e.target.closest('[data-fav]');if(fav){e.stopPropagation();const id=fav.dataset.fav;state.favorites.has(id)?state.favorites.delete(id):state.favorites.add(id);writeStorage('niu_favorites',[...state.favorites]);render();if(!backdrop.classList.contains('hidden'))openDetail(id);return}const chat=e.target.closest('[data-chat]');if(chat){await openChat(chat.dataset.chat);return}const open=e.target.closest('[data-open]');if(open){openDetail(open.dataset.open);return}const edit=e.target.closest('[data-edit]');if(edit){listingForm(state.products.find(x=>x.id===edit.dataset.edit));return}const status=e.target.closest('[data-status]');if(status){
+  const p=state.products.find(x=>x.id===status.dataset.status);
+  if(!p || p.ownerId!==state.user?.id || !canWrite()) return;
+  status.disabled=true;
+  try {
+    const next=p.status==='available'?'reserved':p.status==='reserved'?'sold':'available';
+    await syncProduct({...p,status:next});
+    render();if(status.isConnected) openDetail(p.id);toast('商品狀態已更新。');
+  } catch(err) { toast(err.message); }
+  finally { status.disabled=false; }
+  return;
+}const copy=e.target.closest('[data-copy]');if(copy){const p=state.products.find(x=>x.id===copy.dataset.copy);try{await navigator.clipboard.writeText(p.contact);toast('已複製賣家信箱。')}catch{toast('賣家信箱：'+p.contact)}return}const rowEdit=e.target.closest('[data-row-edit]');if(rowEdit){listingForm(state.products.find(x=>x.id===rowEdit.dataset.rowEdit));return}const del=e.target.closest('[data-delete]');if(del){
+  const id=del.dataset.delete;
+  const p=state.products.find(item=>item.id===id);
+  if(!p || p.ownerId!==state.user?.id || !canWrite() || !confirm('確定刪除這件商品？')) return;
+  del.disabled=true;
+  try {
+    await commitProducts(products=>products.filter(item=>item.id!==id),
+      () => api('/api/products/'+encodeURIComponent(id), {method:'DELETE'}));
+    if(del.isConnected) showMyListingsModal();render();toast('商品已刪除。');
+  } catch(err) { toast(err.message); }
+  finally { del.disabled=false; }
+  return;
+}if(e.target.id==='modal-sell')listingForm()});
+function showMyListingsModal(){if(!state.user){askLogin();return}const mine=state.products.filter(p=>p.ownerId===state.user.id);openModal(`<h2 id="modal-title">我的刊登</h2><p class="modal-intro">集中管理你刊登的校園好物。</p>${mine.length?mine.map(p=>`<div class="my-card-row">${mediaMarkup(p,'my-card-thumb')}<div class="my-card-copy"><strong>${escapeHtml(p.title)}</strong><small>NT$ ${Number(p.price).toLocaleString()}・${p.status==='available'?'販售中':p.status==='reserved'?'已預訂':'已售出'}</small></div><div class="row-actions"><button data-row-edit="${escapeHtml(p.id)}">編輯</button><button data-delete="${escapeHtml(p.id)}">刪除</button></div></div>`).join(''):'<p class="modal-intro">你還沒有刊登商品，刊登後會出現在你所屬科系版。</p>'}<button class="form-submit" id="modal-sell" style="margin-top:18px">＋ 刊登新商品</button>`)}
+$('#search-input').addEventListener('input',e=>{state.query=e.target.value;state.myOnly=false;render()});$('#sort-select').addEventListener('change',e=>{state.sort=e.target.value;render()});$('#sell-open').addEventListener('click',()=>{if(canWrite()) state.user?listingForm():askLogin()});$('#login-open').addEventListener('click',openLogin);$('#user-avatar').addEventListener('click',()=>{if(confirm('要登出宜大拾物嗎？')){writeStorage('niu_user',null);closeModal();state.user=null;state.myOnly=false;renderUser();render();toast('已登出。')}});$('#my-listings-toggle').addEventListener('click',showMyListingsModal);$('#favorites-toggle').addEventListener('click',()=>{state.favoriteOnly=!state.favoriteOnly;state.myOnly=false;state.department='全部';renderDepartments();render();$('#market').scrollIntoView({behavior:'smooth'});toast(state.favoriteOnly?'已顯示收藏商品。':'已顯示全部商品。')});$('#filter-toggle').addEventListener('click',()=>$('#filter-row').classList.toggle('hidden'));$('#clear-filters').addEventListener('click',resetFilters);$('#empty-reset').addEventListener('click',resetFilters);function resetFilters(){state.query='';state.category='全部';state.department='全部';state.myOnly=false;state.favoriteOnly=false;$('#search-input').value='';renderCategories();renderDepartments();render()}
 $('#inbox-open').addEventListener('click',openInbox);
 $('#modal-close').addEventListener('click',closeModal);backdrop.addEventListener('click',e=>{if(e.target===backdrop)closeModal()});document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();if(e.key==='/'&&!['INPUT','TEXTAREA'].includes(document.activeElement.tagName)){e.preventDefault();$('#search-input').focus()}if(e.key==='Enter'&&e.target.closest('[data-open]'))openDetail(e.target.closest('[data-open]').dataset.open)});
-document.addEventListener('submit',async e=>{if(e.target.id==='login-form'){e.preventDefault();const data=new FormData(e.target),name=String(data.get('name')).trim(),email=String(data.get('email')).trim(),department=String(data.get('department'));state.user={id:'u_'+email.toLowerCase(),name,email,department};localStorage.setItem('niu_user',JSON.stringify(state.user));renderUser();closeModal();toast(`歡迎加入，${name}！`)}if(e.target.id==='listing-form'){e.preventDefault();if(!state.user){closeModal();askLogin();return}const form=e.target,submit=form.querySelector('[type=submit]');submit.disabled=true;submit.textContent='正在儲存…';try{const data=new FormData(form),file=form.querySelector('#item-media').files[0];let image=String(data.get('image')).trim(),mediaType='';if(file){const upload=new FormData();upload.append('file',file);const response=await fetch('/api/upload',{method:'POST',body:upload});if(!response.ok)throw new Error((await response.json()).error);const result=await response.json();image=result.url;mediaType=result.media_type}const old=state.editingId&&state.products.find(p=>p.id===state.editingId),p={...(old||{}),id:old?.id||'p_'+Date.now(),title:String(data.get('title')).trim(),price:Number(data.get('price')),category:String(data.get('category')),condition:String(data.get('condition')),department:String(data.get('department')),location:String(data.get('location')).trim()||'校園面交',description:String(data.get('description')).trim(),image:image||old?.image||'',mediaType:mediaType||(file?'':old?.mediaType||''),emoji:old?.emoji||'📦',seller:state.user.name,contact:state.user.email,ownerId:state.user.id,status:old?.status||'available',createdAt:old?.createdAt||Date.now()};if(old)state.products=state.products.map(x=>x.id===old.id?p:x);else state.products.unshift(p);save();if(state.server)await api('/api/products',{method:'POST',body:JSON.stringify(p)});state.myOnly=false;closeModal();render();toast(old?'商品資料已更新。':'商品刊登成功！')}catch(err){submit.disabled=false;submit.textContent=state.editingId?'儲存修改':'刊登商品';toast(err.message||'儲存失敗，請再試一次。')}}if(e.target.id==='chat-form'){e.preventDefault();const form=e.target,text=$('#chat-text'),file=$('#chat-media').files[0],productId=form.dataset.product;if(!text.value.trim()&&!file)return;const button=form.querySelector('button');button.disabled=true;try{let mediaUrl='',mediaType='';if(file){const fd=new FormData();fd.append('file',file);const up=await fetch('/api/upload',{method:'POST',body:fd});if(!up.ok)throw new Error((await up.json()).error);const u=await up.json();mediaUrl=u.url;mediaType=u.media_type}await api(`/api/chats/${encodeURIComponent(productId)}`,{method:'POST',body:JSON.stringify({sender_id:state.user.id,sender_name:state.user.name,sender_department:state.user.department,body:text.value.trim(),media_url:mediaUrl,media_type:mediaType})});form.reset();await refreshChat(productId)}catch(err){toast(err.message)}finally{button.disabled=false}}});load();
+$('#market-retry').addEventListener('click',load);
+document.addEventListener('change',event=>{
+  const input=event.target;
+  if(!input.matches('input[type=file][name=media]')||!input.files.length) return;
+  const picker=input.closest('.media-picker');
+  for(const other of picker.querySelectorAll('input[type=file]')){
+    if(other!==input) other.value='';
+  }
+  const name=picker.querySelector('.media-selection');
+  name.textContent=input.files[0].name;
+  name.hidden=false;
+});
+
+function login(form){
+  const fields=new FormData(form);
+  const name=String(fields.get('name')).trim(), email=String(fields.get('email')).trim();
+  if(!name){toast('請輸入稱呼。');return;}
+  state.user={id:'u_'+email.toLowerCase(),name,email,department:String(fields.get('department'))};
+  writeStorage('niu_user',state.user);
+  renderUser();closeModal();toast(`歡迎加入，${name}！`);
+}
+
+async function submitListing(form){
+  if(!state.user){askLogin();return;}
+  if(!canWrite()) return;
+  const submit=form.querySelector('[type=submit]');
+  if(submit.disabled) return;
+  const user=state.user;
+  const old=state.products.find(product=>product.id===state.editingId);
+  if(old&&old.ownerId!==user.id) return;
+
+  const data=new FormData(form);
+  const title=String(data.get('title')).trim();
+  const price=Number(data.get('price'));
+  if(!title){toast('請輸入商品名稱');return;}
+  if(!Number.isSafeInteger(price)||price<0){toast('售價須為 0 元以上的整數。');return;}
+  const id=old?.id||form.dataset.listingId||'p_'+Array.from(
+    crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')
+  ).join('');
+  form.dataset.listingId=id;
+  submit.disabled=true;
+  submit.textContent='正在儲存…';
+  try {
+    const file=selectedMedia(form);
+    let image=String(data.get('image')).trim()||old?.image||'';
+    let mediaType=image===old?.image?old?.mediaType||'':'';
+    if(file){
+      const media=await uploadMedia(file);
+      image=media.url;
+      mediaType=media.media_type;
+    }
+    if(!form.isConnected||state.user!==user) return;
+    const product={...old,id,title,price,image,mediaType,
+      category:String(data.get('category')),condition:String(data.get('condition')),
+      department:String(data.get('department')),location:String(data.get('location')).trim()||'校園面交',
+      description:String(data.get('description')).trim(),emoji:old?.emoji||'📦',
+      seller:user.name,contact:user.email,ownerId:user.id,
+      status:old?.status||'available',createdAt:old?.createdAt||Date.now()};
+    await syncProduct(product);
+    if(form.isConnected){
+      closeModal();
+      resetFilters();
+      if(!old) $('#market').scrollIntoView({behavior:'smooth'});
+    }else render();
+    toast(old?'商品資料已更新。':'商品刊登成功！');
+  }catch(err){
+    if(form.isConnected) toast(err.message||'儲存失敗，請再試一次。');
+  }finally{
+    submit.disabled=false;
+    submit.textContent=old?'儲存修改':'刊登商品';
+  }
+}
+async function submitChat(form){
+  const user=state.user;
+  if(!user||!canUseChat()) return;
+  const send=form.querySelector('[type=submit]');
+  const message=form.elements.body.value.trim(),file=selectedMedia(form);
+  if(send.disabled||(!message&&!file)) return;
+  send.disabled=true;
+  try{
+    const media=file?await uploadMedia(file):null;
+    if(!form.isConnected||state.user!==user) return;
+    await api('/api/chats/'+encodeURIComponent(form.dataset.product),{
+      method:'POST',body:JSON.stringify({sender_id:user.id,sender_name:user.name,
+        sender_department:user.department,body:message,media_url:media?.url||'',media_type:media?.media_type||''})
+    });
+    if(!form.isConnected) return;
+    // Keep text written while the previous message was sending.
+    if(form.elements.body.value.trim()===message) form.elements.body.value='';
+    if(selectedMedia(form)===file&&file){
+      for(const input of form.querySelectorAll('input[type=file]')) input.value='';
+      form.querySelector('.media-selection').hidden=true;
+    }
+    await form.refreshMessages();
+  }catch(err){if(form.isConnected) toast(err.message);}
+  finally{send.disabled=false;}
+}
+const submitHandlers={'login-form':login,'listing-form':submitListing,'chat-form':submitChat};
+document.addEventListener('submit',event=>{
+  const handle=submitHandlers[event.target.id];
+  if(!handle) return;
+  event.preventDefault();
+  void handle(event.target);
+});
+renderUser();
+renderCategories();
+renderDepartments();
+render();
+void load();

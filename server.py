@@ -1,7 +1,6 @@
 """Local Flask + SQLite server for the NIU campus marketplace demo."""
 from __future__ import annotations
 
-import mimetypes
 import os
 import sqlite3
 import uuid
@@ -10,7 +9,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
-from werkzeug.utils import secure_filename
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -18,8 +16,16 @@ UPLOADS = ROOT / "uploads"
 DATA.mkdir(exist_ok=True)
 UPLOADS.mkdir(exist_ok=True)
 DB_PATH = DATA / "marketplace.sqlite3"
-app = Flask(__name__, static_folder=str(ROOT), static_url_path="")
-app.config["MAX_CONTENT_LENGTH"] = 80 * 1024 * 1024
+app = Flask(__name__, static_folder=None)
+app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
+MAX_MEDIA_BYTES = 80 * 1024 * 1024
+MULTIPART_OVERHEAD = 64 * 1024
+MEDIA_EXTENSIONS = {
+    "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp",
+    "image/gif": "gif", "video/mp4": "mp4", "video/webm": "webm",
+    "video/quicktime": "mov",
+}
+PRODUCT_OPTIONAL_TEXT = ("location", "description", "image", "emoji", "department", "ownerId", "mediaType")
 
 
 @contextmanager
@@ -52,11 +58,17 @@ def init_db():
             id TEXT PRIMARY KEY, product_id TEXT NOT NULL, sender_id TEXT NOT NULL,
             sender_name TEXT NOT NULL, sender_department TEXT DEFAULT '', body TEXT DEFAULT '',
             media_url TEXT DEFAULT '', media_type TEXT DEFAULT '', created_at TEXT NOT NULL)""")
+        conn.execute("CREATE INDEX IF NOT EXISTS messages_by_product_time ON messages(product_id, created_at)")
 
 
 @app.get("/")
 def home():
     return send_from_directory(ROOT, "index.html")
+
+
+@app.get("/<any(app.js, styles.css, features.css, manifest.webmanifest):asset>")
+def public_asset(asset):
+    return send_from_directory(ROOT, asset)
 
 
 @app.get("/api/products")
@@ -68,12 +80,31 @@ def get_products():
 
 @app.post("/api/products")
 def upsert_product():
-    item = request.get_json(force=True)
-    required = ("id", "title", "price", "category", "condition", "seller", "contact")
-    if any(not item.get(key) for key in required):
+    item = request.get_json(silent=True)
+    required_text = ("id", "title", "category", "condition", "seller", "contact")
+    if not isinstance(item, dict) or any(
+        not isinstance(item.get(key), str) or not item[key].strip()
+        for key in required_text
+    ):
         return jsonify(error="商品資料不完整"), 400
+    price = item.get("price")
+    if type(price) is not int or not 0 <= price <= 2**53 - 1:
+        return jsonify(error="售價須為 0 元以上的整數"), 400
+    if any(item.get(key) is not None and not isinstance(item[key], str) for key in PRODUCT_OPTIONAL_TEXT):
+        return jsonify(error="商品欄位格式錯誤"), 400
+    status = item.get("status")
+    if status in (None, ""):
+        status = "available"
+    if status not in ("available", "reserved", "sold"):
+        return jsonify(error="交易狀態不正確"), 400
+    created_at = item.get("createdAt")
+    if created_at in (None, ""):
+        created_at = int(datetime.now(timezone.utc).timestamp() * 1000)
+    if type(created_at) is not int or not 0 <= created_at <= 2**53 - 1:
+        return jsonify(error="商品日期格式錯誤"), 400
+    item = {**item, "title": item["title"].strip(), "status": status, "createdAt": created_at}
     fields = ("id", "title", "price", "category", "condition", "seller", "contact", "location", "description", "image", "emoji", "status", "createdAt", "department", "ownerId", "mediaType")
-    values = [item.get(key, "") for key in fields]
+    values = [item[key] if item.get(key) is not None else "" for key in fields]
     columns = ",".join(fields)
     updates = ",".join(f"{key}=excluded.{key}" for key in fields[1:])
     with db() as conn:
@@ -92,15 +123,22 @@ def delete_product(product_id):
 @app.get("/api/chats/<product_id>")
 def get_chat(product_id):
     with db() as conn:
-        rows = conn.execute("SELECT * FROM messages WHERE product_id=? ORDER BY created_at", (product_id,)).fetchall()
+        if not conn.execute("SELECT 1 FROM products WHERE id=?", (product_id,)).fetchone():
+            return jsonify(error="商品不存在"), 404
+        rows = conn.execute("SELECT * FROM messages WHERE product_id=? ORDER BY created_at, id", (product_id,)).fetchall()
     return jsonify([dict(row) for row in rows])
 
 
 @app.post("/api/chats/<product_id>")
 def post_chat(product_id):
-    body = request.get_json(force=True)
-    message = str(body.get("body", "")).strip()
-    media_url = str(body.get("media_url", ""))
+    body = request.get_json(silent=True)
+    fields = ("sender_id", "sender_name", "sender_department", "body", "media_url", "media_type")
+    if not isinstance(body, dict) or any(not isinstance(body.get(key, ""), str) for key in fields):
+        return jsonify(error="訊息格式錯誤"), 400
+    if not body.get("sender_id", "").strip():
+        return jsonify(error="請登入後再傳送訊息"), 400
+    message = body.get("body", "").strip()
+    media_url = body.get("media_url", "").strip()
     if not message and not media_url:
         return jsonify(error="請輸入訊息或選擇媒體"), 400
     item = {"id": uuid.uuid4().hex, "product_id": product_id,
@@ -119,40 +157,54 @@ def post_chat(product_id):
 
 @app.get("/api/inbox")
 def inbox():
-    user_id = request.args.get("user_id", "")
+    user_id = request.args.get("user_id", "").strip()
+    if not user_id:
+        return jsonify([])
     with db() as conn:
         rows = conn.execute("""SELECT p.id, p.title, p.seller, p.department, p.image,
-            p.mediaType, MAX(m.created_at) AS last_message,
-            (SELECT body FROM messages WHERE product_id=p.id ORDER BY created_at DESC LIMIT 1) AS last_text
-            FROM messages m JOIN products p ON p.id=m.product_id
-            WHERE m.sender_id=? OR p.ownerId=?
-            GROUP BY p.id ORDER BY last_message DESC""", (user_id, user_id)).fetchall()
+            p.mediaType, p.ownerId, m.created_at AS last_message, m.body AS last_text
+            FROM products p JOIN messages m ON m.id=(
+                SELECT id FROM messages WHERE product_id=p.id ORDER BY created_at DESC, id DESC LIMIT 1
+            )
+            WHERE p.ownerId=? OR EXISTS (
+                SELECT 1 FROM messages WHERE product_id=p.id AND sender_id=?
+            )
+            ORDER BY last_message DESC, p.id""", (user_id, user_id)).fetchall()
     return jsonify([dict(row) for row in rows])
 
 
 @app.post("/api/upload")
 def upload_media():
+    request.max_content_length = MAX_MEDIA_BYTES + MULTIPART_OVERHEAD
     media = request.files.get("file")
     if not media or not media.filename:
         return jsonify(error="沒有選擇檔案"), 400
     mime = media.mimetype or "application/octet-stream"
-    allowed_mime = {"image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/webm", "video/quicktime"}
-    if mime not in allowed_mime:
-        return jsonify(error="僅支援照片或影片"), 415
-    suffix = mimetypes.guess_extension(mime) or Path(secure_filename(media.filename)).suffix[:12]
-    filename = f"{uuid.uuid4().hex}{suffix}"
+    if mime not in MEDIA_EXTENSIONS:
+        return jsonify(error="僅支援 JPG、PNG、WebP、GIF、MP4、WebM 或 MOV"), 415
+    media.stream.seek(0, os.SEEK_END)
+    size = media.stream.tell()
+    media.stream.seek(0)
+    if not size:
+        return jsonify(error="檔案是空的，請重新選擇"), 400
+    if size > MAX_MEDIA_BYTES:
+        return too_large(None)
+    filename = f"{uuid.uuid4().hex}.{MEDIA_EXTENSIONS[mime]}"
     media.save(UPLOADS / filename)
     return jsonify(url=f"/uploads/{filename}", media_type="video" if mime.startswith("video/") else "image")
 
 
 @app.get("/uploads/<path:filename>")
 def uploaded_file(filename):
-    return send_from_directory(UPLOADS, filename)
+    response = send_from_directory(UPLOADS, filename)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @app.errorhandler(413)
 def too_large(_error):
-    return jsonify(error="檔案超過 80 MB，請先壓縮後再上傳"), 413
+    message = "檔案超過 80 MB，請先壓縮後再上傳" if request.endpoint == "upload_media" else "資料量超出限制"
+    return jsonify(error=message), 413
 
 
 if __name__ == "__main__":
