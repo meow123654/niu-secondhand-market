@@ -33,7 +33,7 @@ const state={
   myOnly:false, favoriteOnly:false, editingId:null, connection:'loading', chatTimer:null
 };
 const maxMediaBytes=80*1024*1024;
-const mediaAccept='.jpg,.jpeg,.png,.webp,.gif,.mp4,.webm,.mov';
+const mediaByForm=new WeakMap();
 const $=s=>document.querySelector(s),grid=$('#product-grid'),backdrop=$('#modal-backdrop'),modalContent=$('#modal-content');
 const escapeHtml=(s='')=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const deptName=code=>DEPARTMENTS.find(d=>d[0]===code)?.[1]||'全校好物';
@@ -42,7 +42,7 @@ async function api(path, options={}){
   if(typeof options.body==='string') headers.set('Content-Type','application/json');
   let response;
   try{
-    const signal=options.signal||(!options.method?AbortSignal.timeout(10000):undefined);
+    const signal=options.signal||(!options.method?globalThis.AbortSignal?.timeout?.(10000):undefined);
     response=await fetch(path,{...options,headers,signal});
   }catch{
     throw new Error('連線暫時中斷，請稍後再試。');
@@ -50,7 +50,7 @@ async function api(path, options={}){
   if(response.status===204) return null;
   const data=await response.json().catch(()=>null);
   if(!response.ok||data===null){
-    const error=new Error(data?.error||'伺服器目前無法回應，請稍後再試。');
+    const error=new Error(data?.error||(response.status===413?'上傳超過伺服器的單檔限制，請縮小後再試。':'伺服器目前無法回應，請稍後再試。'));
     error.status=response.status;
     throw error;
   }
@@ -117,7 +117,38 @@ function renderUser(){$('#login-open').classList.toggle('hidden',!!state.user);$
 function renderCategories(){$('#category-list').innerHTML=CATEGORIES.map(c=>`<button class="category-chip ${state.category===c?'active':''}" data-category="${c}">${c}</button>`).join('')}
 function renderDepartments(){$('#department-list').innerHTML=`<button class="department-chip ${state.department==='全部'?'active':''}" data-department="全部">全校 <small>全部科系</small></button>`+DEPARTMENTS.map(([id,name])=>`<button class="department-chip ${state.department===id?'active':''}" data-department="${id}"><span>${name}</span><small>${id}</small></button>`).join('')}
 function visibleProducts(){let arr=state.products.filter(p=>(!state.myOnly&&(!state.favoriteOnly||state.favorites.has(p.id))||state.myOnly&&state.user&&p.ownerId===state.user.id)&&(state.department==='全部'||p.department===state.department)&&(state.category==='全部'||p.category===state.category)&&(!state.query||`${p.title} ${p.description} ${p.category} ${deptName(p.department)}`.toLowerCase().includes(state.query.toLowerCase())));if(state.sort==='price-low')arr.sort((a,b)=>a.price-b.price);else if(state.sort==='price-high')arr.sort((a,b)=>b.price-a.price);else arr.sort((a,b)=>b.createdAt-a.createdAt);return arr}
-function mediaMarkup(p,cls=''){if(p.mediaType==='video')return `<video class="${cls}" src="${escapeHtml(p.image)}" muted playsinline controls preload="metadata"></video>`;return `<img class="${cls}" src="${escapeHtml(p.image||'')}" alt="${escapeHtml(p.title)}" loading="lazy" onerror="this.style.display='none'">`}
+function playbackSource(src){
+  // Existing media may have a year-long cached response from before byte-range support.
+  return /^\/uploads\/[\w.-]+$/.test(src)?src+'?playback=2':src;
+}
+function mediaMarkup(p,cls=''){
+  if(p.mediaType==='video'){
+    return `<video class="${cls}" src="${escapeHtml(playbackSource(p.image))}" aria-label="${escapeHtml(p.title)}影片" playsinline controls preload="metadata"></video>`;
+  }
+  return `<img class="${cls}" src="${escapeHtml(p.image||'')}" alt="${escapeHtml(p.title)}" loading="lazy" onerror="this.style.display='none'">`;
+}
+document.addEventListener('error',event=>{
+  const video=event.target;
+  if(!(video instanceof HTMLVideoElement)||!video.error||video.error.code===1) return;
+  const notice=document.createElement('div');
+  notice.className='video-error '+video.className;
+  const message=document.createElement('span');
+  message.textContent=video.error.code===2?'影片載入中斷，請重新開啟。':'這個瀏覽器無法播放這段影片，可下載後使用手機播放器觀看。';
+  notice.append(message);
+  const src=video.currentSrc||video.src;
+  if(src){
+    const url=new URL(src,document.baseURI);
+    if((url.origin===location.origin&&url.pathname.startsWith('/uploads/')&&['http:','https:'].includes(url.protocol))||
+       url.protocol==='blob:'||/^data:video\//i.test(src)){
+      const link=document.createElement('a');
+      link.textContent='下載影片原檔';
+      link.href=src;
+      link.download='';
+      notice.append(link);
+    }
+  }
+  video.replaceWith(notice);
+},true);
 function render(){const arr=visibleProducts();grid.innerHTML=arr.map(p=>`<article class="product-card" data-open="${escapeHtml(p.id)}" tabindex="0" aria-label="查看商品：${escapeHtml(p.title)}"><div class="product-image"><div class="image-fallback">${escapeHtml(p.emoji||'📦')}</div>${mediaMarkup(p)}<span class="product-badge">${p.status==='reserved'?'已預訂':escapeHtml(p.category)}</span><button class="favorite-btn ${state.favorites.has(p.id)?'selected':''}" data-fav="${escapeHtml(p.id)}" aria-label="加入或取消收藏">${state.favorites.has(p.id)?'♥':'♡'}</button>${p.status==='sold'?'<div class="sold-overlay">SOLD OUT</div>':''}</div><div class="product-info"><div class="product-meta"><span>${escapeHtml(p.location||'校園面交')}</span><span class="condition">${escapeHtml(p.condition)}</span></div><h3 class="product-title">${escapeHtml(p.title)}</h3><div class="product-dept">${escapeHtml(deptName(p.department))}</div><div class="product-bottom"><span class="product-price"><small>NT$</small>${Number(p.price).toLocaleString()}</span><span class="seller-mini"><span class="seller-dot">${escapeHtml(p.seller.slice(0,1))}</span>${escapeHtml(p.seller)}</span></div></div></article>`).join('');$('#result-count').textContent=`${deptName(state.department)}・找到 ${arr.length} 件好物` ;$('#empty-state').classList.toggle('hidden',arr.length>0||['loading','error'].includes(state.connection));grid.classList.toggle('hidden',arr.length===0);$('#clear-filters').classList.toggle('hidden',!state.query&&state.category==='全部'&&state.department==='全部'&&!state.myOnly&&!state.favoriteOnly)}
 function toast(msg){const el=$('#toast');el.textContent=msg;el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),2600)}
 function openModal(html){
@@ -136,21 +167,35 @@ function closeModal(){
 }
 function mediaPicker(id, inputClass=''){
   return `<div class="media-picker ${inputClass}">
-    <label>選擇照片或影片<input id="${id}" type="file" name="media" accept="${mediaAccept}"></label>
+    <label>從相簿選擇<input id="${id}" type="file" name="media" accept="image/*,video/*"></label>
     <label>拍照<input id="${id}-camera" type="file" name="media" accept="image/*" capture="environment"></label>
+    <label>錄影<input id="${id}-record" type="file" name="media" accept="video/*" capture="environment"></label>
     <span class="media-selection" aria-live="polite" hidden></span>
   </div>`;
 }
 function selectedMedia(form){
-  return [...form.querySelectorAll('input[name=media]')].find(input=>input.files.length)?.files[0];
+  return mediaByForm.get(form);
 }
 async function uploadMedia(file){
-  if(state.connection!=='ready') throw new Error('上傳需要連線至市集伺服器。');
+  if(state.connection!=='ready') throw new Error('請從市集網址開啟，才能上傳照片或影片。');
   if(file.size===0) throw new Error('檔案是空的，請重新選擇。');
   if(file.size>maxMediaBytes) throw new Error('檔案超過 80 MB，請先壓縮後再上傳。');
-  const form=new FormData();
-  form.append('file',file);
-  return api('/api/upload',{method:'POST',body:form});
+  const mimeByExtension={jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp',
+    gif:'image/gif',mp4:'video/mp4',m4v:'video/mp4',mov:'video/quicktime',webm:'video/webm'};
+  const browserType=file.type.toLowerCase().split(';')[0];
+  const mime=Object.values(mimeByExtension).includes(browserType)?browserType:
+    mimeByExtension[file.name.toLowerCase().split('.').pop()];
+  if(typeof mime!=='string') throw new Error('請選擇 JPG、PNG、WebP、GIF 照片，或 MP4、WebM、MOV 影片。');
+  try{
+    return await api('/api/upload',{method:'POST',body:file,
+      headers:{'Content-Type':mime,'X-Upload-Size':String(file.size)}});
+  }catch(error){
+    // An already-running classroom server may still expect a multipart file.
+    if(error.status!==400||error.message!=='沒有選擇檔案') throw error;
+    const form=new FormData();
+    form.append('file',file.slice(0,file.size,mime),file.name);
+    return api('/api/upload',{method:'POST',body:form});
+  }
 }
 function askLogin(){toast('請先登入，再刊登商品或傳送訊息。');openLogin()}
 function openLogin(){openModal(`<h2 id="modal-title">加入宜大拾物</h2><p class="modal-intro">選擇自己的科系，看看系上同學分享的課本與好物。</p><div class="demo-login"><strong>課程展示版登入</strong><p>這是展示帳號，未串接學校單一登入。使用同一個網站位址的同學可以共用商品與聊天資料。</p></div><form id="login-form"><div class="field"><label for="login-name">你的稱呼</label><input id="login-name" name="name" placeholder="例如：林同學" required maxlength="20"></div><div class="field"><label for="login-email">校園信箱</label><input id="login-email" name="email" type="email" placeholder="student@niu.edu.tw" required></div><div class="field"><label for="login-department">所屬科系</label><select id="login-department" name="department" required>${DEPARTMENTS.map(([id,n])=>`<option value="${id}">${id}・${n}</option>`).join('')}</select></div><button class="form-submit">進入校園市集</button></form>`)}
@@ -225,7 +270,7 @@ function openChat(productId, productSummary){
 function chatMessage(message,userId){
   const m=message;
   const media=m.media_url?m.media_type==='video'
-    ?`<video src="${escapeHtml(m.media_url)}" controls playsinline preload="metadata"></video>`
+    ?`<video src="${escapeHtml(playbackSource(m.media_url))}" controls playsinline preload="metadata"></video>`
     :`<img src="${escapeHtml(m.media_url)}" alt="聊天圖片">`:'';
   return `<div class="chat-message ${m.sender_id===userId?'mine':''}">
     <div class="chat-who">${escapeHtml(m.sender_name)}${m.sender_department?'・'+escapeHtml(deptName(m.sender_department)):''}</div>
@@ -253,7 +298,7 @@ async function openInbox(){
     if(list.isConnected) list.textContent=err.message;
   }
 }
-document.addEventListener('click',async e=>{const dept=e.target.closest('[data-department]');if(dept){state.department=dept.dataset.department;state.myOnly=false;renderDepartments();render();return}const cat=e.target.closest('[data-category]');if(cat){state.category=cat.dataset.category;state.myOnly=false;state.favoriteOnly=false;renderCategories();render();return}const fav=e.target.closest('[data-fav]');if(fav){e.stopPropagation();const id=fav.dataset.fav;state.favorites.has(id)?state.favorites.delete(id):state.favorites.add(id);writeStorage('niu_favorites',[...state.favorites]);render();if(!backdrop.classList.contains('hidden'))openDetail(id);return}const chat=e.target.closest('[data-chat]');if(chat){await openChat(chat.dataset.chat);return}const open=e.target.closest('[data-open]');if(open){openDetail(open.dataset.open);return}const edit=e.target.closest('[data-edit]');if(edit){listingForm(state.products.find(x=>x.id===edit.dataset.edit));return}const status=e.target.closest('[data-status]');if(status){
+document.addEventListener('click',async e=>{const dept=e.target.closest('[data-department]');if(dept){state.department=dept.dataset.department;state.myOnly=false;renderDepartments();render();return}const cat=e.target.closest('[data-category]');if(cat){state.category=cat.dataset.category;state.myOnly=false;state.favoriteOnly=false;renderCategories();render();return}const fav=e.target.closest('[data-fav]');if(fav){e.stopPropagation();const id=fav.dataset.fav;state.favorites.has(id)?state.favorites.delete(id):state.favorites.add(id);writeStorage('niu_favorites',[...state.favorites]);render();if(!backdrop.classList.contains('hidden'))openDetail(id);return}const chat=e.target.closest('[data-chat]');if(chat){await openChat(chat.dataset.chat);return}if(e.target.closest('video,.video-error'))return;const open=e.target.closest('[data-open]');if(open){openDetail(open.dataset.open);return}const edit=e.target.closest('[data-edit]');if(edit){listingForm(state.products.find(x=>x.id===edit.dataset.edit));return}const status=e.target.closest('[data-status]');if(status){
   const p=state.products.find(x=>x.id===status.dataset.status);
   if(!p || p.ownerId!==state.user?.id || !canWrite()) return;
   status.disabled=true;
@@ -280,17 +325,19 @@ document.addEventListener('click',async e=>{const dept=e.target.closest('[data-d
 function showMyListingsModal(){if(!state.user){askLogin();return}const mine=state.products.filter(p=>p.ownerId===state.user.id);openModal(`<h2 id="modal-title">我的刊登</h2><p class="modal-intro">集中管理你刊登的校園好物。</p>${mine.length?mine.map(p=>`<div class="my-card-row">${mediaMarkup(p,'my-card-thumb')}<div class="my-card-copy"><strong>${escapeHtml(p.title)}</strong><small>NT$ ${Number(p.price).toLocaleString()}・${p.status==='available'?'販售中':p.status==='reserved'?'已預訂':'已售出'}</small></div><div class="row-actions"><button data-row-edit="${escapeHtml(p.id)}">編輯</button><button data-delete="${escapeHtml(p.id)}">刪除</button></div></div>`).join(''):'<p class="modal-intro">你還沒有刊登商品，刊登後會出現在你所屬科系版。</p>'}<button class="form-submit" id="modal-sell" style="margin-top:18px">＋ 刊登新商品</button>`)}
 $('#search-input').addEventListener('input',e=>{state.query=e.target.value;state.myOnly=false;render()});$('#sort-select').addEventListener('change',e=>{state.sort=e.target.value;render()});$('#sell-open').addEventListener('click',()=>{if(canWrite()) state.user?listingForm():askLogin()});$('#login-open').addEventListener('click',openLogin);$('#user-avatar').addEventListener('click',()=>{if(confirm('要登出宜大拾物嗎？')){writeStorage('niu_user',null);closeModal();state.user=null;state.myOnly=false;renderUser();render();toast('已登出。')}});$('#my-listings-toggle').addEventListener('click',showMyListingsModal);$('#favorites-toggle').addEventListener('click',()=>{state.favoriteOnly=!state.favoriteOnly;state.myOnly=false;state.department='全部';renderDepartments();render();$('#market').scrollIntoView({behavior:'smooth'});toast(state.favoriteOnly?'已顯示收藏商品。':'已顯示全部商品。')});$('#filter-toggle').addEventListener('click',()=>$('#filter-row').classList.toggle('hidden'));$('#clear-filters').addEventListener('click',resetFilters);$('#empty-reset').addEventListener('click',resetFilters);function resetFilters(){state.query='';state.category='全部';state.department='全部';state.myOnly=false;state.favoriteOnly=false;$('#search-input').value='';renderCategories();renderDepartments();render()}
 $('#inbox-open').addEventListener('click',openInbox);
-$('#modal-close').addEventListener('click',closeModal);backdrop.addEventListener('click',e=>{if(e.target===backdrop)closeModal()});document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();if(e.key==='/'&&!['INPUT','TEXTAREA'].includes(document.activeElement.tagName)){e.preventDefault();$('#search-input').focus()}if(e.key==='Enter'&&e.target.closest('[data-open]'))openDetail(e.target.closest('[data-open]').dataset.open)});
+$('#modal-close').addEventListener('click',closeModal);backdrop.addEventListener('click',e=>{if(e.target===backdrop)closeModal()});document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();if(e.key==='/'&&!['INPUT','TEXTAREA'].includes(document.activeElement.tagName)){e.preventDefault();$('#search-input').focus()}if(e.key==='Enter'&&e.target.matches('[data-open]'))openDetail(e.target.dataset.open)});
 $('#market-retry').addEventListener('click',load);
 document.addEventListener('change',event=>{
   const input=event.target;
   if(!input.matches('input[type=file][name=media]')||!input.files.length) return;
   const picker=input.closest('.media-picker');
-  for(const other of picker.querySelectorAll('input[type=file]')){
-    if(other!==input) other.value='';
-  }
+  const file=input.files[0];
+  mediaByForm.set(input.form,file);
+  // Keep the last confirmed attachment if the next picker is cancelled.
+  // Clearing the native control also lets the same file be selected again.
+  input.value='';
   const name=picker.querySelector('.media-selection');
-  name.textContent=input.files[0].name;
+  name.textContent=`已選擇：${file.name}`;
   name.hidden=false;
 });
 
@@ -371,7 +418,7 @@ async function submitChat(form){
     // Keep text written while the previous message was sending.
     if(form.elements.body.value.trim()===message) form.elements.body.value='';
     if(selectedMedia(form)===file&&file){
-      for(const input of form.querySelectorAll('input[type=file]')) input.value='';
+      mediaByForm.delete(form);
       form.querySelector('.media-selection').hidden=true;
     }
     await form.refreshMessages();

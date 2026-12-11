@@ -176,27 +176,51 @@ def inbox():
 @app.post("/api/upload")
 def upload_media():
     request.max_content_length = MAX_MEDIA_BYTES + MULTIPART_OVERHEAD
-    media = request.files.get("file")
-    if not media or not media.filename:
-        return jsonify(error="沒有選擇檔案"), 400
-    mime = media.mimetype or "application/octet-stream"
+    expected_size = None
+    if request.mimetype == "multipart/form-data":
+        media = request.files.get("file")
+        if not media or not media.filename:
+            return jsonify(error="沒有選擇檔案"), 400
+        mime, stream = media.mimetype, media.stream
+    else:
+        mime = request.mimetype
+        expected_size = request.content_length
+        size_header = request.headers.get("X-Upload-Size")
+        if size_header is not None:
+            if not size_header.isascii() or not size_header.isdigit() or len(size_header) > 15:
+                return jsonify(error="上傳檔案大小格式錯誤"), 400
+            if expected_size is not None and int(size_header) != expected_size:
+                return jsonify(error="上傳檔案大小不一致，請重新選擇"), 400
+            expected_size = int(size_header)
+        if expected_size is not None and expected_size > MAX_MEDIA_BYTES:
+            return too_large(None)
+        stream = request.stream
     if mime not in MEDIA_EXTENSIONS:
         return jsonify(error="僅支援 JPG、PNG、WebP、GIF、MP4、WebM 或 MOV"), 415
-    media.stream.seek(0, os.SEEK_END)
-    size = media.stream.tell()
-    media.stream.seek(0)
-    if not size:
-        return jsonify(error="檔案是空的，請重新選擇"), 400
-    if size > MAX_MEDIA_BYTES:
-        return too_large(None)
     filename = f"{uuid.uuid4().hex}.{MEDIA_EXTENSIONS[mime]}"
-    media.save(UPLOADS / filename)
+    pending = UPLOADS / (filename + ".part")
+    size = 0
+    try:
+        with pending.open("xb") as output:
+            while chunk := stream.read(256 * 1024):
+                size += len(chunk)
+                if size > MAX_MEDIA_BYTES:
+                    return too_large(None)
+                output.write(chunk)
+        if size == 0:
+            return jsonify(error="檔案是空的，請重新選擇"), 400
+        if expected_size is not None and expected_size != size:
+            return jsonify(error="上傳中斷，請再試一次"), 400
+        pending.replace(UPLOADS / filename)
+    finally:
+        pending.unlink(missing_ok=True)
     return jsonify(url=f"/uploads/{filename}", media_type="video" if mime.startswith("video/") else "image")
 
 
 @app.get("/uploads/<path:filename>")
 def uploaded_file(filename):
     response = send_from_directory(UPLOADS, filename)
+    response.headers["Accept-Ranges"] = "bytes"
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
 

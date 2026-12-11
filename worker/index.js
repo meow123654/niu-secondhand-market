@@ -5,14 +5,52 @@ const multipartOverhead=64*1024;
 const optionalProductText=["location","description","image","emoji","department","ownerId","mediaType"];
 const reply=(body,status=200)=>new Response(JSON.stringify(body),{status,headers:JSON_HEADERS});
 
+async function serveMedia(request, bucket, key) {
+  if (!/^[a-f0-9-]{36}\.(jpg|png|webp|gif|mp4|webm|mov)$/.test(key)) {
+    return new Response("Not found", {status: 404});
+  }
+  const isHead = request.method === "HEAD";
+  const rangeHeader = request.headers.get("range") || "";
+  const range = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  // Metadata lets us answer probes, suffix reads and invalid ranges without
+  // loading the entire video into the Worker.
+  const object = isHead || range ? await bucket.head(key) : await bucket.get(key);
+  if (!object) return new Response("Not found", {status: 404});
+  const headers = new Headers({
+    "content-type": object.httpMetadata?.contentType || "application/octet-stream",
+    "content-length": String(object.size),
+    "accept-ranges": "bytes",
+    "cache-control": "public, max-age=31536000, immutable",
+    "x-content-type-options": "nosniff",
+    "etag": object.httpEtag,
+  });
+  if (isHead) return new Response(null, {headers});
+  if (!range) return new Response(object.body, {headers});
+  const ifRange = request.headers.get("if-range");
+  if ((ifRange && ifRange !== object.httpEtag) || !(range[1] || range[2])) {
+    const whole = await bucket.get(key);
+    return whole ? new Response(whole.body, {headers}) : new Response("Not found", {status: 404});
+  }
+  const size = object.size;
+  const offset = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+  const last = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+  if (offset > last) {
+    return new Response(null, {status: 416, headers: {"content-range": `bytes */${size}`, "accept-ranges": "bytes"}});
+  }
+  const length = last - offset + 1;
+  const chunk = await bucket.get(key, {range: {offset, length}});
+  if (!chunk) return new Response("Not found", {status: 404});
+  headers.set("content-range", `bytes ${offset}-${last}/${size}`);
+  headers.set("content-length", String(length));
+  return new Response(chunk.body, {status: 206, headers});
+}
+
 async function route(request,env){
   const url=new URL(request.url),path=url.pathname;
   if(request.method==="GET"&&path==="/")return new Response(env.ASSETS,{headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-cache"}});
   if(request.method==="GET"&&path==="/manifest.webmanifest")return new Response(env.MANIFEST,{headers:{"content-type":"application/manifest+json; charset=utf-8","cache-control":"public, max-age=3600"}});
-  if(path.startsWith("/uploads/")&&request.method==="GET"){
-    const key=path.slice("/uploads/".length);if(!/^[a-f0-9-]{36}\.(jpg|png|webp|gif|mp4|webm|mov)$/.test(key))return new Response("Not found",{status:404});
-    const object=await env.BUCKET.get(key);if(!object)return new Response("Not found",{status:404});
-    return new Response(object.body,{headers:{"content-type":object.httpMetadata?.contentType||"application/octet-stream","cache-control":"public, max-age=31536000, immutable","x-content-type-options":"nosniff"}});
+  if(path.startsWith("/uploads/")&&["GET","HEAD"].includes(request.method)){
+    return serveMedia(request,env.BUCKET,path.slice("/uploads/".length));
   }
   if(path==="/api/products"&&request.method==="GET"){
     const {results=[]}=await env.DB.prepare("SELECT * FROM products ORDER BY createdAt DESC").all();return reply(results);
@@ -79,18 +117,40 @@ async function route(request,env){
     return reply(results);
   }
   if(path==="/api/upload"&&request.method==="POST"){
-    if(Number(request.headers.get("content-length"))>maxMediaBytes+multipartOverhead){
-      return reply({error:"檔案超過 80 MB，請先壓縮後再上傳"},413);
+    let mime=(request.headers.get("content-type")||"").split(";")[0].toLowerCase();
+    const length=request.headers.get("content-length");
+    const tooLarge=()=>reply({error:"檔案超過 80 MB，請先壓縮後再上傳"},413);
+    let size, body;
+    if(mime==="multipart/form-data"){
+      if(Number(length)>maxMediaBytes+multipartOverhead) return tooLarge();
+      const form=await request.formData().catch(()=>null);
+      const file=form?.get("file");
+      if(!file||typeof file.stream!=="function"||!file.name) return reply({error:"沒有選擇檔案"},400);
+      mime=file.type;
+      size=file.size;
+      body=file;
+    }else{
+      const declared=request.headers.get("x-upload-size");
+      if(!/^\d{1,15}$/.test(length??declared??"")) return reply({error:"缺少有效的檔案大小，請重新選擇"},400);
+      size=Number(length??declared);
+      if(declared!==null&&(!/^\d{1,15}$/.test(declared)||Number(declared)!==size)){
+        return reply({error:"上傳檔案大小不一致，請重新選擇"},400);
+      }
+      body=request.body;
     }
-    const form=await request.formData().catch(()=>null);
-    if(!form) return reply({error:"上傳格式錯誤"},400);
-    const file=form.get("file");
-    if(!file||typeof file.arrayBuffer!=="function"||!file.name) return reply({error:"沒有選擇檔案"},400);
-    const mime=file.type;
     if(!Object.hasOwn(allowedMedia,mime)) return reply({error:"僅支援 JPG、PNG、WebP、GIF、MP4、WebM 或 MOV"},415);
-    if(!file.size) return reply({error:"檔案是空的，請重新選擇"},400);
-    if(file.size>maxMediaBytes) return reply({error:"檔案超過 80 MB，請先壓縮後再上傳"},413);
-    const key=`${crypto.randomUUID()}.${allowedMedia[mime]}`;await env.BUCKET.put(key,await file.arrayBuffer(),{httpMetadata:{contentType:mime}});return reply({url:`/uploads/${key}`,media_type:mime.startsWith("video/")?"video":"image"});
+    if(size>maxMediaBytes) return tooLarge();
+    if(!size||!body) return reply({error:"檔案是空的，請重新選擇"},400);
+    const key=`${crypto.randomUUID()}.${allowedMedia[mime]}`;
+    const options={httpMetadata:{contentType:mime}};
+    if(length===null&&body===request.body){
+      // R2 needs a known length even when a proxy strips Content-Length.
+      const stream=new FixedLengthStream(size);
+      await Promise.all([body.pipeTo(stream.writable),env.BUCKET.put(key,stream.readable,options)]);
+    }else{
+      await env.BUCKET.put(key,body,options);
+    }
+    return reply({url:`/uploads/${key}`,media_type:mime.startsWith("video/")?"video":"image"});
   }
   return new Response("Not found",{status:404});
 }
