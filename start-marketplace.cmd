@@ -40,9 +40,13 @@ if errorlevel 1 (
     if errorlevel 1 goto failed
 )
 
-echo Open http://127.0.0.1:8000/ in your browser after the server starts.
+echo Starting the marketplace. Your browser will open when it is ready.
 echo Keep this window open while using the marketplace.
-"%MARKET_PY%" server.py
+if /i "%~1"=="--local" (
+    "%MARKET_PY%" server.py --open-browser --local
+) else (
+    "%MARKET_PY%" server.py --open-browser
+)
 if errorlevel 1 goto failed
 exit /b 0
 

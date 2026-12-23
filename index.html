@@ -26,7 +26,24 @@
     </section>
     <section class="market-section" id="market">
       <div class="section-heading"><div><div class="eyebrow section-eyebrow">THE CAMPUS FINDS</div><h2>逛逛校園市集 <span class="heading-spark">✳</span></h2><p>每件好物，都值得遇見下一個喜歡它的人。</p></div><button class="sell-btn" id="sell-open"><span>＋</span> 刊登商品</button></div>
-      <div class="toolbar"><label class="search-box"><span aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="搜尋課本、檯燈、生活好物..." aria-label="搜尋商品"><kbd>/</kbd></label><button class="filter-btn" id="filter-toggle">☷ <span>篩選</span></button><button class="my-listings-btn" id="my-listings-toggle">我的刊登 <span>↗</span></button></div>
+      <div class="toolbar"><label class="search-box"><span aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="搜尋課本、檯燈、生活好物..." aria-label="搜尋商品"><kbd>/</kbd></label><button class="filter-btn" id="filter-toggle" aria-expanded="false" aria-controls="market-filters">☷ <span>篩選</span></button><button class="my-listings-btn" id="my-listings-toggle">我的刊登 <span>↗</span></button></div>
+      <div id="market-filters" class="market-filters hidden" role="group" aria-label="價格與交易狀態">
+        <div class="price-fields">
+          <span>價格 NT$</span>
+          <input id="price-min" inputmode="numeric" placeholder="最低價" aria-label="最低價" aria-describedby="price-error">
+          <span>至</span>
+          <input id="price-max" inputmode="numeric" placeholder="最高價" aria-label="最高價" aria-describedby="price-error">
+        </div>
+        <label>交易狀態
+          <select id="status-filter">
+            <option value="">全部狀態</option>
+            <option value="available">販售中</option>
+            <option value="reserved">已預訂</option>
+            <option value="sold">已售出</option>
+          </select>
+        </label>
+      </div>
+      <p id="price-error" role="alert" hidden></p>
       <div class="filter-row" id="filter-row"><div class="category-list" id="category-list" role="group" aria-label="商品分類"></div><label class="sort-select">排序 <select id="sort-select" aria-label="商品排序"><option value="latest">最新上架</option><option value="price-low">價格由低到高</option><option value="price-high">價格由高到低</option></select></label></div>
       <section class="department-board" aria-label="依科系逛市集"><div class="department-board-head"><div><span class="eyebrow">YOUR CAMPUS, YOUR BOARD</span><h3>依科系逛逛 <span>✳</span></h3></div><span class="department-hint">課本和好物，各系自己找</span></div><div id="department-list" class="department-list"></div></section>
       <div class="market-connection" id="market-connection" hidden>
@@ -36,7 +53,7 @@
       </div>
       <div class="result-line"><span id="result-count">正在載入商品…</span><button class="clear-filters hidden" id="clear-filters">清除篩選 ×</button></div>
       <div class="product-grid" id="product-grid" aria-live="polite"></div>
-      <div class="empty-state hidden" id="empty-state"><span>🧺</span><h3>這裡還沒有符合的好物</h3><p>換個關鍵字或分類，再找找看吧。</p><button id="empty-reset">清除條件</button></div>
+      <div class="empty-state hidden" id="empty-state"><span>🧺</span><h3>這裡還沒有符合的好物</h3><p>試試其他關鍵字，或放寬篩選條件。</p><button id="empty-reset">清除條件</button></div>
     </section>
     <section class="how-section" id="how"><div class="how-title"><div class="eyebrow">SIMPLE & SAFE</div><h2>在校園，交易很簡單。</h2><p>不用等物流，從發現好物到安心交接，只要三步。</p></div><div class="steps"><article><span class="step-no">01</span><span class="step-icon">🔎</span><h3>找到喜歡的好物</h3><p>用關鍵字或分類，快速找到課本與生活用品。</p></article><article><span class="step-no">02</span><span class="step-icon">💬</span><h3>直接聯絡賣家</h3><p>查看商品資訊，透過賣家提供的方式聯絡。</p></article><article><span class="step-no">03</span><span class="step-icon">🤝</span><h3>相約校園面交</h3><p>約好時間地點，當面確認商品後完成交易。</p></article></div><div class="how-foot"><span>♻</span> 好物再流動，讓校園生活更永續。</div></section>
   </main>

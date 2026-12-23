@@ -45,6 +45,20 @@ async function serveMedia(request, bucket, key) {
   return new Response(chunk.body, {status: 206, headers});
 }
 
+async function chatError(db, productId, userId, buyerId) {
+  if (!userId) return reply({error:"請登入後再開啟對話"}, 400);
+  const product = await db.prepare("SELECT ownerId FROM products WHERE id=?").bind(productId).first();
+  if (!product) return reply({error:"商品不存在"}, 404);
+  if (product.ownerId === userId) {
+    if (buyerId === userId) return reply({error:"請從收件匣選擇買家"}, 400);
+    const contact = await db.prepare(`SELECT 1 FROM messages
+      WHERE product_id=? AND buyer_id=? AND sender_id=? LIMIT 1`).bind(productId, buyerId, buyerId).first();
+    if (!contact) return reply({error:"這位買家尚未詢問商品"}, 403);
+  } else if (buyerId !== userId) {
+    return reply({error:"只能開啟自己的對話"}, 403);
+  }
+}
+
 async function route(request,env){
   const url=new URL(request.url),path=url.pathname;
   if(request.method==="GET"&&path==="/")return new Response(env.ASSETS,{headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-cache"}});
@@ -85,35 +99,58 @@ async function route(request,env){
   }
   const chat=path.match(/^\/api\/chats\/([\w-]+)$/);
   if(chat&&request.method==="GET"){
-    const exists=await env.DB.prepare("SELECT id FROM products WHERE id=?").bind(chat[1]).first();
-    if(!exists) return reply({error:"商品不存在"},404);
-    const {results=[]}=await env.DB.prepare("SELECT * FROM messages WHERE product_id=? ORDER BY created_at, id").bind(chat[1]).all();return reply(results);
+    const userId = url.searchParams.get("user_id")?.trim();
+    const buyerId = url.searchParams.get("buyer_id")?.trim() || userId;
+    const error = await chatError(env.DB, chat[1], userId, buyerId);
+    if (error) return error;
+    const {results=[]} = await env.DB.prepare(`SELECT * FROM messages
+      WHERE product_id=? AND buyer_id=? ORDER BY created_at, id`).bind(chat[1], buyerId).all();
+    return reply(results);
   }
   if(chat&&request.method==="POST"){
     const b=await request.json().catch(()=>null);
-    const fields=["sender_id","sender_name","sender_department","body","media_url","media_type"];
+    const fields=["sender_id","sender_name","sender_department","body","media_url","media_type","buyer_id"];
     if(!b||typeof b!=="object"||Array.isArray(b)||fields.some(key=>key in b&&typeof b[key]!=="string")){
       return reply({error:"訊息格式錯誤"},400);
     }
-    if(!b.sender_id?.trim()) return reply({error:"請登入後再傳送訊息"},400);
+    const senderId = b.sender_id?.trim();
+    if(!senderId) return reply({error:"請登入後再傳送訊息"},400);
+    const buyerId = b.buyer_id?.trim() || senderId;
     const body=(b.body||"").trim(),media=(b.media_url||"").trim();
     if(!body&&!media) return reply({error:"請輸入訊息或選擇媒體"},400);
-    const exists=await env.DB.prepare("SELECT id FROM products WHERE id=?").bind(chat[1]).first();if(!exists)return reply({error:"商品不存在"},404);
-    const m={id:crypto.randomUUID(),product_id:chat[1],sender_id:String(b.sender_id||""),sender_name:String(b.sender_name||"訪客").slice(0,30),sender_department:String(b.sender_department||"").slice(0,60),body:body.slice(0,2000),media_url:media,media_type:String(b.media_type||""),created_at:new Date().toISOString()};
-    await env.DB.prepare("INSERT INTO messages (id,product_id,sender_id,sender_name,sender_department,body,media_url,media_type,created_at) VALUES (?,?,?,?,?,?,?,?,?)").bind(m.id,m.product_id,m.sender_id,m.sender_name,m.sender_department,m.body,m.media_url,m.media_type,m.created_at).run();return reply(m,201);
+    const error = await chatError(env.DB, chat[1], senderId, buyerId);
+    if (error) return error;
+    const m = {
+      id:crypto.randomUUID(), product_id:chat[1], buyer_id:buyerId, sender_id:senderId,
+      sender_name:(b.sender_name || "訪客").slice(0,30),
+      sender_department:(b.sender_department || "").slice(0,60), body:body.slice(0,2000),
+      media_url:media, media_type:b.media_type || "", created_at:new Date().toISOString()
+    };
+    await env.DB.prepare(`INSERT INTO messages (id,product_id,buyer_id,sender_id,sender_name,
+      sender_department,body,media_url,media_type,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`)
+      .bind(m.id,m.product_id,m.buyer_id,m.sender_id,m.sender_name,m.sender_department,m.body,
+        m.media_url,m.media_type,m.created_at).run();
+    return reply(m,201);
   }
   if(path==="/api/inbox"&&request.method==="GET"){
     const user=(url.searchParams.get("user_id")||"").trim();
     if(!user) return reply([]);
-    const {results=[]}=await env.DB.prepare(`SELECT p.id,p.title,p.seller,p.department,p.image,
-      p.mediaType,p.ownerId,m.created_at AS last_message,m.body AS last_text
-      FROM products p JOIN messages m ON m.id=(
-        SELECT id FROM messages WHERE product_id=p.id ORDER BY created_at DESC,id DESC LIMIT 1
+    const {results=[]}=await env.DB.prepare(`WITH rooms AS (
+        SELECT DISTINCT m.product_id, m.buyer_id
+        FROM messages m JOIN products p ON p.id=m.product_id
+        WHERE m.buyer_id IS NOT NULL AND (p.ownerId=? OR m.buyer_id=?)
       )
-      WHERE p.ownerId=? OR EXISTS (
-        SELECT 1 FROM messages WHERE product_id=p.id AND sender_id=?
+      SELECT p.id, p.title, p.seller, p.department, p.image, p.mediaType, p.ownerId,
+        r.buyer_id, m.created_at AS last_message, m.body AS last_text,
+        (SELECT sender_name FROM messages
+         WHERE product_id=r.product_id AND buyer_id=r.buyer_id AND sender_id=r.buyer_id
+         ORDER BY created_at DESC, id DESC LIMIT 1) AS buyer_name
+      FROM rooms r JOIN products p ON p.id=r.product_id
+      JOIN messages m ON m.id=(
+        SELECT id FROM messages WHERE product_id=r.product_id AND buyer_id=r.buyer_id
+        ORDER BY created_at DESC, id DESC LIMIT 1
       )
-      ORDER BY last_message DESC,p.id`).bind(user,user).all();
+      ORDER BY last_message DESC, p.id, r.buyer_id`).bind(user,user).all();
     return reply(results);
   }
   if(path==="/api/upload"&&request.method==="POST"){

@@ -57,8 +57,15 @@ def init_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS messages (
             id TEXT PRIMARY KEY, product_id TEXT NOT NULL, sender_id TEXT NOT NULL,
             sender_name TEXT NOT NULL, sender_department TEXT DEFAULT '', body TEXT DEFAULT '',
-            media_url TEXT DEFAULT '', media_type TEXT DEFAULT '', created_at TEXT NOT NULL)""")
+            media_url TEXT DEFAULT '', media_type TEXT DEFAULT '', created_at TEXT NOT NULL,
+            buyer_id TEXT)""")
         conn.execute("CREATE INDEX IF NOT EXISTS messages_by_product_time ON messages(product_id, created_at)")
+        if "buyer_id" not in {r[1] for r in conn.execute("PRAGMA table_info(messages)")}:
+            migration = ROOT / "drizzle" / "0002_buyer_threads.sql"
+            conn.executescript("BEGIN IMMEDIATE;\n" + migration.read_text(encoding="utf-8"))
+        else:
+            conn.execute("""CREATE INDEX IF NOT EXISTS messages_by_buyer_time
+                ON messages(product_id, buyer_id, created_at, id)""")
 
 
 @app.get("/")
@@ -120,38 +127,65 @@ def delete_product(product_id):
     return jsonify(ok=True)
 
 
+def chat_error(conn, product_id, user_id, buyer_id):
+    if not user_id:
+        return jsonify(error="請登入後再開啟對話"), 400
+    product = conn.execute("SELECT ownerId FROM products WHERE id=?", (product_id,)).fetchone()
+    if not product:
+        return jsonify(error="商品不存在"), 404
+    if product["ownerId"] == user_id:
+        if buyer_id == user_id:
+            return jsonify(error="請從收件匣選擇買家"), 400
+        if not conn.execute("""SELECT 1 FROM messages
+                WHERE product_id=? AND buyer_id=? AND sender_id=? LIMIT 1""",
+                (product_id, buyer_id, buyer_id)).fetchone():
+            return jsonify(error="這位買家尚未詢問商品"), 403
+    elif buyer_id != user_id:
+        return jsonify(error="只能開啟自己的對話"), 403
+
+
 @app.get("/api/chats/<product_id>")
 def get_chat(product_id):
+    user_id = request.args.get("user_id", "").strip()
+    buyer_id = request.args.get("buyer_id", "").strip() or user_id
     with db() as conn:
-        if not conn.execute("SELECT 1 FROM products WHERE id=?", (product_id,)).fetchone():
-            return jsonify(error="商品不存在"), 404
-        rows = conn.execute("SELECT * FROM messages WHERE product_id=? ORDER BY created_at, id", (product_id,)).fetchall()
+        error = chat_error(conn, product_id, user_id, buyer_id)
+        if error:
+            return error
+        rows = conn.execute("""SELECT * FROM messages
+            WHERE product_id=? AND buyer_id=? ORDER BY created_at, id""", (product_id, buyer_id)).fetchall()
     return jsonify([dict(row) for row in rows])
 
 
 @app.post("/api/chats/<product_id>")
 def post_chat(product_id):
     body = request.get_json(silent=True)
-    fields = ("sender_id", "sender_name", "sender_department", "body", "media_url", "media_type")
+    fields = ("sender_id", "sender_name", "sender_department", "body", "media_url", "media_type", "buyer_id")
     if not isinstance(body, dict) or any(not isinstance(body.get(key, ""), str) for key in fields):
         return jsonify(error="訊息格式錯誤"), 400
-    if not body.get("sender_id", "").strip():
+    sender_id = body.get("sender_id", "").strip()
+    if not sender_id:
         return jsonify(error="請登入後再傳送訊息"), 400
+    buyer_id = body.get("buyer_id", "").strip() or sender_id
     message = body.get("body", "").strip()
     media_url = body.get("media_url", "").strip()
     if not message and not media_url:
         return jsonify(error="請輸入訊息或選擇媒體"), 400
     item = {"id": uuid.uuid4().hex, "product_id": product_id,
-            "sender_id": str(body.get("sender_id", "")),
+            "sender_id": sender_id, "buyer_id": buyer_id,
             "sender_name": str(body.get("sender_name", "訪客"))[:30],
             "sender_department": str(body.get("sender_department", ""))[:60],
             "body": message[:2000], "media_url": media_url,
             "media_type": str(body.get("media_type", "")),
             "created_at": datetime.now(timezone.utc).isoformat()}
     with db() as conn:
-        if not conn.execute("SELECT 1 FROM products WHERE id=?", (product_id,)).fetchone():
-            return jsonify(error="商品不存在"), 404
-        conn.execute("INSERT INTO messages VALUES (:id,:product_id,:sender_id,:sender_name,:sender_department,:body,:media_url,:media_type,:created_at)", item)
+        error = chat_error(conn, product_id, sender_id, buyer_id)
+        if error:
+            return error
+        conn.execute("""INSERT INTO messages (id,product_id,buyer_id,sender_id,sender_name,
+            sender_department,body,media_url,media_type,created_at)
+            VALUES (:id,:product_id,:buyer_id,:sender_id,:sender_name,:sender_department,
+            :body,:media_url,:media_type,:created_at)""", item)
     return jsonify(item), 201
 
 
@@ -161,15 +195,22 @@ def inbox():
     if not user_id:
         return jsonify([])
     with db() as conn:
-        rows = conn.execute("""SELECT p.id, p.title, p.seller, p.department, p.image,
-            p.mediaType, p.ownerId, m.created_at AS last_message, m.body AS last_text
-            FROM products p JOIN messages m ON m.id=(
-                SELECT id FROM messages WHERE product_id=p.id ORDER BY created_at DESC, id DESC LIMIT 1
+        rows = conn.execute("""WITH rooms AS (
+                SELECT DISTINCT m.product_id, m.buyer_id
+                FROM messages m JOIN products p ON p.id=m.product_id
+                WHERE m.buyer_id IS NOT NULL AND (p.ownerId=? OR m.buyer_id=?)
             )
-            WHERE p.ownerId=? OR EXISTS (
-                SELECT 1 FROM messages WHERE product_id=p.id AND sender_id=?
+            SELECT p.id, p.title, p.seller, p.department, p.image, p.mediaType, p.ownerId,
+                r.buyer_id, m.created_at AS last_message, m.body AS last_text,
+                (SELECT sender_name FROM messages
+                 WHERE product_id=r.product_id AND buyer_id=r.buyer_id AND sender_id=r.buyer_id
+                 ORDER BY created_at DESC, id DESC LIMIT 1) AS buyer_name
+            FROM rooms r JOIN products p ON p.id=r.product_id
+            JOIN messages m ON m.id=(
+                SELECT id FROM messages WHERE product_id=r.product_id AND buyer_id=r.buyer_id
+                ORDER BY created_at DESC, id DESC LIMIT 1
             )
-            ORDER BY last_message DESC, p.id""", (user_id, user_id)).fetchall()
+            ORDER BY last_message DESC, p.id, r.buyer_id""", (user_id, user_id)).fetchall()
     return jsonify([dict(row) for row in rows])
 
 
@@ -232,5 +273,22 @@ def too_large(_error):
 
 
 if __name__ == "__main__":
+    import argparse
+    import webbrowser
+    from threading import Thread
+    from werkzeug.serving import make_server
+
+    parser = argparse.ArgumentParser(description="NIU campus marketplace")
+    parser.add_argument("--local", action="store_true", help="Listen only on this computer")
+    parser.add_argument("--open-browser", action="store_true", help="Open the market once ready")
+    args = parser.parse_args()
+    host = "127.0.0.1" if args.local else "0.0.0.0"
+    port = int(os.environ.get("PORT", "8000"))
     init_db()
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")), debug=False)
+    # Bind before opening a tab so a busy port never sends the user to another app.
+    with make_server(host, port, app, threaded=True) as httpd:
+        url = f"http://127.0.0.1:{httpd.server_port}/"
+        print(f"Marketplace ready: {url}  (Ctrl+C to stop)", flush=True)
+        if args.open_browser:
+            Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+        httpd.serve_forever()
